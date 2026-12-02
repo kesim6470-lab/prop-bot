@@ -1,0 +1,476 @@
+"""
+PropBot backend — the "brain / records" service.
+
+Architecture:
+    MT5 EA (PropBot.mq5)  ⇄  this FastAPI service (Render)  ⇄  React dashboard (Vercel)
+
+Responsibilities:
+  * Receive telemetry snapshots from every running EA (balance, equity,
+    open positions, daily P/L, drawdown, lock state).
+  * Receive closed-trade reports from the EA (OnTradeTransaction hook).
+  * Serve each EA its remote config: enable/disable, kill switch and
+    risk overrides. The EA polls this on its telemetry timer.
+  * Serve the dashboard a single aggregated view and accept dashboard
+    writes (account registration, parameter changes, kill switch).
+
+Safety model: the backend is an override + monitoring layer only. The EA
+enforces every firm rule locally, so if this service sleeps (Render free
+tier) or is unreachable, trading protection is unaffected.
+
+Auth:
+  * EA endpoints        -> header  X-API-Key: <BOT_API_KEY>
+  * Dashboard endpoints -> header  Authorization: Bearer <DASHBOARD_TOKEN>
+
+Storage:
+  * DATABASE_URL set   -> Postgres (Render) via SQLAlchemy.
+  * DATABASE_URL unset -> local SQLite file (development fallback).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    create_engine,
+    desc,
+)
+from sqlalchemy.orm import Session, declarative_base, sessionmaker
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+if DATABASE_URL.startswith("postgres://"):  # Render/Heroku-style URL fix
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg2://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
+
+if not DATABASE_URL:
+    DATABASE_URL = "sqlite:///./propbot.db"
+
+BOT_API_KEY = os.environ.get("BOT_API_KEY", "dev-bot-key")
+DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "dev-dashboard-token")
+
+# An account is shown OFFLINE on the dashboard when its newest telemetry
+# is older than this many seconds (EA default telemetry period is 60 s).
+OFFLINE_AFTER_SECONDS = 240
+
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
+    pool_pre_ping=True,
+)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+Base = declarative_base()
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def as_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """Normalize a stored timestamp to aware UTC.
+
+    Postgres preserves timezone info; SQLite returns naive datetimes.
+    Everything stored is UTC, so a naive value is safely labelled UTC.
+    """
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+# --------------------------------------------------------------------------
+# Database models
+# --------------------------------------------------------------------------
+
+class Account(Base):
+    """One prop-firm MT5 account plus its remote-control parameters."""
+
+    __tablename__ = "accounts"
+
+    login = Column(String, primary_key=True)
+    server = Column(String, default="")
+    firm = Column(String, default="")
+    label = Column(String, default="")
+    enabled = Column(Boolean, default=True)
+    kill_switch = Column(Boolean, default=False)
+    # Remote risk overrides; NULL means "EA uses its local inputs".
+    risk_pct = Column(Float, nullable=True)
+    daily_loss_pct = Column(Float, nullable=True)
+    max_dd_pct = Column(Float, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class Telemetry(Base):
+    """One telemetry snapshot posted by an EA."""
+
+    __tablename__ = "telemetry"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    login = Column(String, index=True, nullable=False)
+    ts = Column(DateTime(timezone=True), default=utcnow, index=True)
+    balance = Column(Float, default=0.0)
+    equity = Column(Float, default=0.0)
+    floating = Column(Float, default=0.0)
+    daily_pnl_pct = Column(Float, default=0.0)
+    dd_pct = Column(Float, default=0.0)
+    locked = Column(Boolean, default=False)
+    lock_reason = Column(String, default="")
+    positions = Column(Text, default="[]")  # JSON array snapshot
+
+
+class Trade(Base):
+    """One closed trade, reported by the EA when the deal closes."""
+
+    __tablename__ = "trades"
+    __table_args__ = (UniqueConstraint("login", "ticket", name="uq_login_ticket"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    login = Column(String, index=True, nullable=False)
+    ticket = Column(String, index=True, nullable=False)  # MT5 position id
+    symbol = Column(String, default="")
+    type = Column(String, default="")  # "buy" | "sell"
+    volume = Column(Float, default=0.0)
+    open_price = Column(Float, default=0.0)
+    close_price = Column(Float, default=0.0)
+    profit = Column(Float, default=0.0)
+    open_ts = Column(DateTime(timezone=True), nullable=True)
+    close_ts = Column(DateTime(timezone=True), nullable=True)
+
+
+Base.metadata.create_all(bind=engine)
+
+
+# --------------------------------------------------------------------------
+# Request/response schemas
+# --------------------------------------------------------------------------
+
+class PositionIn(BaseModel):
+    ticket: int
+    symbol: str = ""
+    type: str = ""
+    volume: float = 0.0
+    open_price: float = 0.0
+    sl: float = 0.0
+    tp: float = 0.0
+    profit: float = 0.0
+
+
+class TradeIn(BaseModel):
+    login: int
+    ticket: int  # MT5 position id
+    symbol: str = ""
+    type: str = ""
+    volume: float = 0.0
+    open_price: float = 0.0
+    close_price: float = 0.0
+    profit: float = 0.0
+    open_ts: Optional[int] = None   # unix epoch (broker server time)
+    close_ts: Optional[int] = None  # unix epoch (broker server time)
+
+
+class TelemetryIn(BaseModel):
+    login: int
+    server: str = ""
+    symbol: str = ""
+    balance: float
+    equity: float
+    floating: float = 0.0
+    daily_pnl_pct: float = 0.0
+    dd_pct: float = 0.0
+    locked: bool = False
+    lock_reason: str = ""
+    trades_today: int = 0
+    positions: list[PositionIn] = Field(default_factory=list)
+    # Optional: closed deals bundled into a telemetry payload. The EA's
+    # primary path is POST /api/trades; this is accepted for completeness
+    # and stored through the same idempotent upsert.
+    closed: list[TradeIn] = Field(default_factory=list)
+
+
+class AccountIn(BaseModel):
+    login: int
+    server: str = ""
+    firm: str = ""
+    label: str = ""
+    enabled: bool = True
+    kill_switch: bool = False
+    risk_pct: Optional[float] = None
+    daily_loss_pct: Optional[float] = None
+    max_dd_pct: Optional[float] = None
+
+
+# --------------------------------------------------------------------------
+# Auth dependencies
+# --------------------------------------------------------------------------
+
+def require_ea(x_api_key: str = Header(default="")) -> None:
+    if x_api_key != BOT_API_KEY:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid API key")
+
+
+def require_dashboard(authorization: str = Header(default="")) -> None:
+    expected = f"Bearer {DASHBOARD_TOKEN}"
+    if authorization != expected:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid dashboard token")
+
+
+def get_db() -> Session:
+    db = SessionLocal()
+    try:
+        yield db  # type: ignore[misc]
+    finally:
+        db.close()
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+def epoch_to_dt(value: Optional[int]) -> Optional[datetime]:
+    if not value:
+        return None
+    return datetime.fromtimestamp(value, tz=timezone.utc)
+
+
+def upsert_trade(db: Session, item: TradeIn) -> None:
+    """Insert a closed trade, or update it if (login, ticket) exists."""
+    login = str(item.login)
+    ticket = str(item.ticket)
+    row = (
+        db.query(Trade)
+        .filter(Trade.login == login, Trade.ticket == ticket)
+        .one_or_none()
+    )
+    if row is None:
+        row = Trade(login=login, ticket=ticket)
+        db.add(row)
+    row.symbol = item.symbol
+    row.type = item.type
+    row.volume = item.volume
+    row.open_price = item.open_price
+    row.close_price = item.close_price
+    row.profit = item.profit
+    row.open_ts = epoch_to_dt(item.open_ts)
+    row.close_ts = epoch_to_dt(item.close_ts)
+
+
+def get_or_create_account(db: Session, login: str, server: str = "") -> Account:
+    account = db.get(Account, login)
+    if account is None:
+        account = Account(login=login, server=server)
+        db.add(account)
+        db.flush()
+    elif server and not account.server:
+        account.server = server
+    return account
+
+
+def account_config(account: Account) -> dict[str, Any]:
+    """The JSON contract the EA polls (flat keys — the EA parses naively)."""
+    return {
+        "login": int(account.login),
+        "enabled": bool(account.enabled),
+        "kill_switch": bool(account.kill_switch),
+        "risk_pct": account.risk_pct if account.risk_pct is not None else -1,
+        "daily_loss_pct": account.daily_loss_pct if account.daily_loss_pct is not None else -1,
+        "max_dd_pct": account.max_dd_pct if account.max_dd_pct is not None else -1,
+    }
+
+
+def default_config(login: str) -> dict[str, Any]:
+    """Config for an EA whose account is not registered yet: run on local inputs."""
+    return {
+        "login": int(login),
+        "enabled": True,
+        "kill_switch": False,
+        "risk_pct": -1,
+        "daily_loss_pct": -1,
+        "max_dd_pct": -1,
+    }
+
+
+# --------------------------------------------------------------------------
+# App
+# --------------------------------------------------------------------------
+
+app = FastAPI(title="PropBot Backend", version="1.0.0")
+
+# The dashboard is served from a different origin (Vercel).
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return {"ok": True, "ts": utcnow().isoformat()}
+
+
+# ------------------------- EA endpoints ----------------------------------
+
+@app.post("/api/telemetry", dependencies=[Depends(require_ea)], status_code=201)
+def post_telemetry(payload: TelemetryIn, db: Session = Depends(get_db)) -> dict[str, Any]:
+    login = str(payload.login)
+    get_or_create_account(db, login, payload.server)
+
+    row = Telemetry(
+        login=login,
+        balance=payload.balance,
+        equity=payload.equity,
+        floating=payload.floating,
+        daily_pnl_pct=payload.daily_pnl_pct,
+        dd_pct=payload.dd_pct,
+        locked=payload.locked,
+        lock_reason=payload.lock_reason,
+        positions=json.dumps([p.model_dump() for p in payload.positions]),
+    )
+    db.add(row)
+
+    for closed_trade in payload.closed:
+        upsert_trade(db, closed_trade)
+
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/trades", dependencies=[Depends(require_ea)], status_code=201)
+def post_trade(payload: TradeIn, db: Session = Depends(get_db)) -> dict[str, Any]:
+    get_or_create_account(db, str(payload.login))
+    upsert_trade(db, payload)
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/accounts/{login}/config", dependencies=[Depends(require_ea)])
+def get_config(login: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+    account = db.get(Account, login)
+    if account is None:
+        return default_config(login)
+    return account_config(account)
+
+
+# ---------------------- Dashboard endpoints -------------------------------
+
+@app.post("/api/accounts", dependencies=[Depends(require_dashboard)])
+def register_account(payload: AccountIn, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Register a new account or update an existing account's parameters."""
+    account = get_or_create_account(db, str(payload.login), payload.server)
+    account.server = payload.server or account.server
+    account.firm = payload.firm
+    account.label = payload.label
+    account.enabled = payload.enabled
+    account.kill_switch = payload.kill_switch
+    account.risk_pct = payload.risk_pct
+    account.daily_loss_pct = payload.daily_loss_pct
+    account.max_dd_pct = payload.max_dd_pct
+    db.commit()
+    return account_config(account) | {
+        "server": account.server,
+        "firm": account.firm,
+        "label": account.label,
+    }
+
+
+@app.post("/api/accounts/{login}/kill", dependencies=[Depends(require_dashboard)])
+def kill_account(login: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Set the kill switch. The EA picks this up on its next config poll,
+    closes all its positions and stops opening new ones."""
+    account = db.get(Account, login)
+    if account is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "account not registered")
+    account.kill_switch = True
+    db.commit()
+    return {"ok": True, "login": int(login), "kill_switch": True}
+
+
+@app.get("/api/dashboard", dependencies=[Depends(require_dashboard)])
+def dashboard(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Aggregated view for the dashboard UI: every account with its latest
+    telemetry, open positions and the most recent closed trades."""
+    now = utcnow()
+    accounts_out: list[dict[str, Any]] = []
+
+    for account in db.query(Account).order_by(Account.created_at).all():
+        latest = (
+            db.query(Telemetry)
+            .filter(Telemetry.login == account.login)
+            .order_by(desc(Telemetry.ts))
+            .first()
+        )
+        entry: dict[str, Any] = {
+            "login": int(account.login),
+            "server": account.server,
+            "firm": account.firm,
+            "label": account.label,
+            "enabled": bool(account.enabled),
+            "kill_switch": bool(account.kill_switch),
+            "risk_pct": account.risk_pct,
+            "daily_loss_pct": account.daily_loss_pct,
+            "max_dd_pct": account.max_dd_pct,
+            "status": "OFFLINE",
+            "telemetry": None,
+            "positions": [],
+        }
+        if latest is not None:
+            latest_ts = as_utc(latest.ts)
+            age = (now - latest_ts).total_seconds() if latest_ts else 1e18
+            if latest.locked:
+                entry["status"] = "LOCKED"
+            elif age <= OFFLINE_AFTER_SECONDS:
+                entry["status"] = "LIVE"
+            entry["telemetry"] = {
+                "ts": latest_ts.isoformat() if latest_ts else None,
+                "age_seconds": int(age),
+                "balance": latest.balance,
+                "equity": latest.equity,
+                "floating": latest.floating,
+                "daily_pnl_pct": latest.daily_pnl_pct,
+                "dd_pct": latest.dd_pct,
+                "locked": bool(latest.locked),
+                "lock_reason": latest.lock_reason,
+            }
+            try:
+                entry["positions"] = json.loads(latest.positions or "[]")
+            except json.JSONDecodeError:
+                entry["positions"] = []
+        accounts_out.append(entry)
+
+    trades = (
+        db.query(Trade).order_by(desc(Trade.close_ts)).limit(50).all()
+    )
+    trades_out = [
+        {
+            "login": int(t.login),
+            "ticket": t.ticket,
+            "symbol": t.symbol,
+            "type": t.type,
+            "volume": t.volume,
+            "open_price": t.open_price,
+            "close_price": t.close_price,
+            "profit": t.profit,
+            "open_ts": t.open_ts.isoformat() if t.open_ts else None,
+            "close_ts": t.close_ts.isoformat() if t.close_ts else None,
+        }
+        for t in trades
+    ]
+
+    return {"accounts": accounts_out, "recent_trades": trades_out}
