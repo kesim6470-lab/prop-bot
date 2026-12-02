@@ -1,0 +1,18 @@
+# Render blueprint — creates the backend web service.
+# The Postgres database (propbot-db) is created separately in the Render
+# dashboard; copy its Internal Database URL into DATABASE_URL below.
+services:
+  - type: web
+    name: prop-bot-backend
+    env: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: DATABASE_URL
+        sync: false # paste the Internal Database URL of propbot-db
+      - key: BOT_API_KEY
+        sync: false # must match InpApiKey in the EA
+      - key: DASHBOARD_TOKEN
+        sync: false # must match DASHBOARD_TOKEN in frontend/public/config.js
