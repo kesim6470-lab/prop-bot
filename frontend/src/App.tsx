@@ -8,7 +8,17 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
-import { fetchDashboard, killAccount, saveAccount } from "./api";
+import {
+  clearSession,
+  fetchAuthStatus,
+  fetchDashboard,
+  getSessionToken,
+  getSessionUser,
+  killAccount,
+  login,
+  saveAccount,
+  setupLogin,
+} from "./api";
 import type { Account, DashboardData, Position, Trade } from "./types";
 
 const POLL_MS = 10_000;
@@ -373,7 +383,108 @@ function TradesTable({ trades }: { trades: Trade[] }) {
   );
 }
 
+function LoginPage({ onDone }: { onDone: () => void }) {
+  const [configured, setConfigured] = useState<boolean | null>(null);
+  const [userId, setUserId] = useState("");
+  const [password, setPassword] = useState("");
+  const [broker, setBroker] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    fetchAuthStatus()
+      .then(setConfigured)
+      .catch(() => setConfigured(true));
+  }, []);
+
+  const onSubmit = async (): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    try {
+      if (configured) {
+        await login(userId.trim(), password, broker.trim());
+      } else {
+        await setupLogin(userId.trim(), password, broker.trim());
+      }
+      onDone();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Login failed — try again");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          Prop<span>Bot</span>
+        </div>
+      </header>
+      <div className="login-wrap">
+        <section className="card login-card">
+          <h2 className="login-title">
+            {configured === null
+              ? "Loading…"
+              : configured
+                ? "Log in"
+                : "Create your login"}
+          </h2>
+          <p className="muted">
+            {configured
+              ? "Enter your ID and password to open the dashboard."
+              : "First time here: choose the ID and password you will use for this dashboard."}
+          </p>
+          <div className="login-form">
+            <label>
+              ID
+              <input
+                type="text"
+                value={userId}
+                autoComplete="username"
+                placeholder="e.g. kesim"
+                onChange={(e) => setUserId(e.target.value)}
+              />
+            </label>
+            <label>
+              Password
+              <input
+                type="password"
+                value={password}
+                autoComplete={configured ? "current-password" : "new-password"}
+                placeholder={configured ? "Your password" : "At least 6 characters"}
+                onChange={(e) => setPassword(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && userId && password) void onSubmit();
+                }}
+              />
+            </label>
+            <label>
+              Broker / firm <span className="hint">(optional)</span>
+              <input
+                type="text"
+                value={broker}
+                placeholder="e.g. FTMO, Exness…"
+                onChange={(e) => setBroker(e.target.value)}
+              />
+            </label>
+            {error && <p className="neg">{error}</p>}
+            <button
+              className="btn login-btn"
+              onClick={() => void onSubmit()}
+              disabled={busy || !userId || !password || configured === null}
+            >
+              {busy ? "Please wait…" : configured ? "Log in" : "Create login & enter"}
+            </button>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
+  const [authed, setAuthed] = useState<boolean>(() => getSessionToken() !== "");
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
@@ -385,15 +496,33 @@ export default function App() {
       setError(null);
       setUpdatedAt(new Date());
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to reach the backend");
+      const msg = e instanceof Error ? e.message : "Failed to reach the backend";
+      if (msg.startsWith("Backend 401")) {
+        clearSession();
+        setAuthed(false);
+        return;
+      }
+      setError(msg);
     }
   }, []);
 
   useEffect(() => {
+    if (!authed) return;
     void load();
     const id = window.setInterval(() => void load(), POLL_MS);
     return () => window.clearInterval(id);
-  }, [load]);
+  }, [authed, load]);
+
+  if (!authed) {
+    return <LoginPage onDone={() => setAuthed(true)} />;
+  }
+
+  const session = getSessionUser();
+  const onLogout = (): void => {
+    clearSession();
+    setData(null);
+    setAuthed(false);
+  };
 
   return (
     <div className="app">
@@ -409,14 +538,21 @@ export default function App() {
           ) : (
             <span>Loading…</span>
           )}
+          <span className="session-label">
+            {session.userId}
+            {session.broker ? ` · ${session.broker}` : ""}
+          </span>
+          <button className="btn btn-small" onClick={onLogout}>
+            Log out
+          </button>
         </div>
       </header>
 
       {data === null && !error && <p className="muted center">Loading dashboard…</p>}
       {data === null && error && (
         <p className="muted center">
-          Could not load the dashboard. Check BACKEND_URL and DASHBOARD_TOKEN in
-          config.js — the backend may also be waking up (Render free tier).
+          Could not load the dashboard. The backend may be waking up — it
+          retries automatically every 10 seconds.
         </p>
       )}
 

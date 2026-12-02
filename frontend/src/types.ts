@@ -2,7 +2,7 @@
 
 export interface AppConfig {
   BACKEND_URL: string;
-  DASHBOARD_TOKEN: string;
+  DASHBOARD_TOKEN?: string; // legacy — no longer used; login page instead
 }
 
 declare global {

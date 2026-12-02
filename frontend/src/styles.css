@@ -318,3 +318,73 @@ th {
   text-align: center;
   padding: 32px 0;
 }
+
+/* ---------- login page ---------- */
+
+.login-wrap {
+  display: flex;
+  justify-content: center;
+  padding-top: 48px;
+}
+
+.login-card {
+  width: 100%;
+  max-width: 380px;
+  padding: 24px;
+}
+
+.login-title {
+  margin: 0 0 6px;
+  font-size: 20px;
+}
+
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.login-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.login-form input {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 10px 11px;
+  font-size: 15px;
+  width: 100%;
+}
+
+.login-form .hint {
+  margin-left: 0;
+}
+
+.login-btn {
+  margin-top: 4px;
+  padding: 11px 14px;
+  font-size: 15px;
+}
+
+.topbar-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.session-label {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.btn-small {
+  padding: 5px 10px;
+  font-size: 12.5px;
+}
