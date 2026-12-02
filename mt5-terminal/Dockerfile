@@ -84,6 +84,7 @@ COPY entrypoint.sh /opt/mt5/entrypoint.sh
 COPY startup.ini.template /opt/mt5/startup.ini.template
 RUN chmod +x /opt/mt5/entrypoint.sh
 
-VOLUME ["/data"]
+# NOTE: no Dockerfile VOLUME instruction — Railway rejects it; the /data
+# persistence comes from the Railway Volume attached to the service.
 
 ENTRYPOINT ["/opt/mt5/entrypoint.sh"]
