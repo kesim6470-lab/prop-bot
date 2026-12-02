@@ -28,8 +28,11 @@ Storage:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import secrets
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -153,6 +156,20 @@ class Trade(Base):
     close_ts = Column(DateTime(timezone=True), nullable=True)
 
 
+class DashboardUser(Base):
+    """The dashboard login (single owner). Created from the dashboard's
+    own first-run setup page — the password is stored only as a salted
+    PBKDF2 hash, never in code, config files or chat."""
+
+    __tablename__ = "dashboard_user"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String, unique=True, nullable=False)
+    password_hash = Column(String, nullable=False)
+    broker = Column(String, default="")
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
 Base.metadata.create_all(bind=engine)
 
 
@@ -213,6 +230,12 @@ class AccountIn(BaseModel):
     risk_pct: Optional[float] = None
     daily_loss_pct: Optional[float] = None
     max_dd_pct: Optional[float] = None
+
+
+class AuthIn(BaseModel):
+    user_id: str
+    password: str
+    broker: str = ""  # optional label, e.g. the broker / firm name
 
 
 # --------------------------------------------------------------------------
@@ -323,6 +346,77 @@ app.add_middleware(
 @app.get("/health")
 def health() -> dict[str, Any]:
     return {"ok": True, "ts": utcnow().isoformat()}
+
+
+# ---------------------- Dashboard login (owner) ---------------------------
+
+_PBKDF2_ROUNDS = 200_000
+
+
+def _hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, _PBKDF2_ROUNDS)
+    return f"{salt.hex()}${digest.hex()}"
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    try:
+        salt_hex, digest_hex = stored.split("$", 1)
+        digest = hashlib.pbkdf2_hmac(
+            "sha256", password.encode(), bytes.fromhex(salt_hex), _PBKDF2_ROUNDS
+        )
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(digest.hex(), digest_hex)
+
+
+@app.get("/api/auth/status")
+def auth_status(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Whether the owner login exists yet (drives setup vs login page)."""
+    return {"configured": db.query(DashboardUser).first() is not None}
+
+
+@app.post("/api/auth/setup", status_code=201)
+def auth_setup(payload: AuthIn, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """First-run only: create the owner login from the login page itself."""
+    if db.query(DashboardUser).first() is not None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "login already created")
+    user_id = payload.user_id.strip()
+    if len(user_id) < 3 or len(payload.password) < 6:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "ID must be at least 3 characters, password at least 6",
+        )
+    user = DashboardUser(
+        user_id=user_id,
+        password_hash=_hash_password(payload.password),
+        broker=payload.broker.strip(),
+    )
+    db.add(user)
+    db.commit()
+    return {
+        "ok": True,
+        "token": DASHBOARD_TOKEN,
+        "user_id": user.user_id,
+        "broker": user.broker,
+    }
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: AuthIn, db: Session = Depends(get_db)) -> dict[str, Any]:
+    user = (
+        db.query(DashboardUser)
+        .filter(DashboardUser.user_id == payload.user_id.strip())
+        .one_or_none()
+    )
+    if user is None or not _verify_password(payload.password, user.password_hash):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid ID or password")
+    return {
+        "ok": True,
+        "token": DASHBOARD_TOKEN,
+        "user_id": user.user_id,
+        "broker": user.broker,
+    }
 
 
 # ------------------------- EA endpoints ----------------------------------
