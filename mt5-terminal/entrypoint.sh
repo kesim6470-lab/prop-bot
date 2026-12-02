@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# PropBot MT5 terminal entrypoint.
+#
+#   1. Persists the Wine prefix (incl. the whole MT5 install) on /data.
+#   2. Starts a virtual display (Xvfb :99) + optional VNC for one-time
+#      manual steps (first login check, WebRequest whitelist).
+#   3. Generates the EA preset (MQL5/Presets/PropBot.set) from
+#      BACKEND_URL / BOT_API_KEY.
+#   4. Supervises the terminal: polls the backend's /api/terminal/config
+#      (EA-key auth) for the owner's MT5 connection — entered by the owner
+#      on the dashboard's in-page MT5 login form (login ID + password +
+#      broker server, stored encrypted on the backend). When a connection
+#      exists, generates startup.ini from it and runs terminal64.exe in
+#      /portable mode; when it changes, restarts the terminal with the new
+#      one; when it is removed (Disconnect), stops the terminal.
+#
+# No credentials are baked into the image or this script. The MT5 password
+# exists only in the backend's encrypted store, in this process's memory,
+# and in the generated startup.ini on the /data volume (chmod 600).
+
+set -u
+
+log() { echo "[entrypoint $(date -u +%H:%M:%S)] $*"; }
+
+# ---------------------------------------------------------------- config --
+IMAGE_PREFIX=/opt/mt5/wineprefix
+export WINEPREFIX="${WINEPREFIX:-/data/wineprefix}"
+export WINEARCH=win64
+export WINEDEBUG=-all
+export DISPLAY=:99
+
+BACKEND_URL="${BACKEND_URL:-https://prop-bot-production-16a20bde.up.railway.app}"
+BACKEND_URL="${BACKEND_URL%/}"          # EA wants no trailing slash
+BOT_API_KEY="${BOT_API_KEY:-}"
+MT5_SYMBOL="${MT5_SYMBOL:-XAUUSD}"
+MT5_PERIOD="${MT5_PERIOD:-M15}"
+
+TERMINAL_DIR="$WINEPREFIX/drive_c/Program Files/MetaTrader 5"
+TERMINAL_EXE="$TERMINAL_DIR/terminal64.exe"
+WIN_TERMINAL_DIR='C:\Program Files\MetaTrader 5'
+
+[ -n "$BOT_API_KEY" ] || log "WARNING: BOT_API_KEY is empty - the EA will be rejected by the backend (401) until it is set."
+
+# ------------------------------------------------------- persistent volume --
+mkdir -p /data
+if [ ! -d "$WINEPREFIX" ]; then
+  log "First boot: copying Wine prefix + MT5 install to /data (one-time)..."
+  cp -a "$IMAGE_PREFIX" "$WINEPREFIX"
+  log "Copy done."
+fi
+if [ ! -f "$TERMINAL_EXE" ]; then
+  log "ERROR: terminal64.exe not found at $TERMINAL_EXE - the image build did not install MT5."
+  exit 1
+fi
+
+# -------------------------------------------------------------- display -----
+Xvfb :99 -screen 0 1280x800x24 >/var/log/xvfb.log 2>&1 &
+for i in $(seq 1 30); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 1; done
+log "Xvfb up on :99"
+
+# Optional VNC (one-time GUI steps: check login, set the WebRequest
+# whitelist). Only starts when VNC_PASSWORD is set. On Railway you would
+# need a TCP proxy on port 5900 to reach it; locally it just works.
+if [ -n "${VNC_PASSWORD:-}" ]; then
+  mkdir -p /data/.vnc
+  x11vnc -storepasswd "$VNC_PASSWORD" /data/.vnc/passwd >/dev/null 2>&1
+  x11vnc -display :99 -rfbauth /data/.vnc/passwd -forever -shared -bg \
+    -o /var/log/x11vnc.log || log "WARNING: x11vnc failed to start (see /var/log/x11vnc.log)"
+  log "x11vnc listening on 5900"
+fi
+
+# ------------------------------------------------- EA preset (.set file) ----
+# Input names are the EA's real ones (ea/PropBot.mq5):
+#   InpBackendURL, InpApiKey, InpTelemetrySeconds
+mkdir -p "$TERMINAL_DIR/MQL5/Presets"
+cat > "$TERMINAL_DIR/MQL5/Presets/PropBot.set" <<EOF
+InpBackendURL=$BACKEND_URL
+InpApiKey=$BOT_API_KEY
+InpTelemetrySeconds=60
+EOF
+log "Wrote EA preset: InpBackendURL=$BACKEND_URL (key hidden), poll 60s"
+
+# ------------------------------------------------- terminal connection ----
+# The connection comes from the backend (owner's in-page MT5 login).
+# fetch_cfg prints the JSON body of /api/terminal/config.
+fetch_cfg() {
+  curl -s -m 15 -H "X-API-Key: $BOT_API_KEY" "$BACKEND_URL/api/terminal/config"
+}
+
+# write_ini LOGIN PASSWORD SERVER — regenerates startup.ini on the volume.
+write_ini() {
+  local login="$1" password="$2" server="$3"
+  local tmp_ini esc_pw
+  tmp_ini="$(mktemp)"
+  sed -e "s|__MT5_LOGIN__|$login|g" \
+      -e "s|__MT5_SERVER__|$server|g" \
+      -e "s|__MT5_SYMBOL__|$MT5_SYMBOL|g" \
+      -e "s|__MT5_PERIOD__|$MT5_PERIOD|g" \
+      /opt/mt5/startup.ini.template > "$tmp_ini"
+  esc_pw="$(printf '%s' "$password" | sed 's/[&|\\]/\\&/g')"
+  sed -i "s|__MT5_PASSWORD__|$esc_pw|g" "$tmp_ini"
+  # MT5 config files are UTF-16LE; convert so the terminal reliably reads it.
+  if command -v iconv >/dev/null 2>&1; then
+    iconv -f UTF-8 -t UTF-16LE "$tmp_ini" > "$TERMINAL_DIR/startup.ini"
+  else
+    cp "$tmp_ini" "$TERMINAL_DIR/startup.ini"
+  fi
+  chmod 600 "$TERMINAL_DIR/startup.ini"
+  rm -f "$tmp_ini"
+  log "Wrote startup.ini (login=$login, server=$server, symbol=$MT5_SYMBOL, period=$MT5_PERIOD)"
+}
+
+# ------------------------------------------------------- compile fallback ---
+if [ ! -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -f "$TERMINAL_DIR/metaeditor64.exe" ]; then
+  log "PropBot.ex5 missing - trying MetaEditor compile..."
+  wine "$TERMINAL_DIR/metaeditor64.exe" \
+    /compile:"$WIN_TERMINAL_DIR\\MQL5\\Experts\\PropBot.mq5" \
+    /log:"C:\\compile.log" >/dev/null 2>&1 || true
+  wineserver -w || true
+  if [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ]; then
+    log "Compile OK: PropBot.ex5"
+  else
+    log "WARNING: still no PropBot.ex5 - attach/compile once via MetaEditor over VNC (see README)."
+  fi
+fi
+
+# ------------------------------------------------------------- supervisor ---
+cleanup() { log "Stopping..."; wineserver -k || true; }
+trap cleanup TERM INT
+
+cd "$TERMINAL_DIR"
+TERM_PID=""
+LAST_SIG=""
+log "Supervisor up: polling $BACKEND_URL/api/terminal/config every 30s for the owner's MT5 connection (dashboard in-page login)."
+
+start_terminal() {
+  log "Starting MT5 terminal (portable, startup.ini)..."
+  wine "$TERMINAL_EXE" /portable /config:"$WIN_TERMINAL_DIR\\startup.ini" &
+  TERM_PID=$!
+}
+
+stop_terminal() {
+  if [ -n "$TERM_PID" ] && kill -0 "$TERM_PID" 2>/dev/null; then
+    log "Stopping MT5 terminal..."
+    kill "$TERM_PID" 2>/dev/null || true
+    sleep 3
+  fi
+  wineserver -k >/dev/null 2>&1 || true
+  TERM_PID=""
+}
+
+while true; do
+  CFG="$(fetch_cfg || true)"
+  CONFIGURED="$(printf '%s' "$CFG" | jq -r '.configured // false' 2>/dev/null || echo false)"
+  if [ "$CONFIGURED" = "true" ]; then
+    SIG="$(printf '%s' "$CFG" | sha256sum | cut -d' ' -f1)"
+    if [ "$SIG" != "$LAST_SIG" ]; then
+      LOGIN="$(printf '%s' "$CFG" | jq -r '.login')"
+      PASSWORD="$(printf '%s' "$CFG" | jq -r '.password')"
+      SERVER="$(printf '%s' "$CFG" | jq -r '.server')"
+      stop_terminal
+      write_ini "$LOGIN" "$PASSWORD" "$SERVER"
+      LAST_SIG="$SIG"
+      start_terminal
+    elif [ -z "$TERM_PID" ] || ! kill -0 "$TERM_PID" 2>/dev/null; then
+      log "Terminal not running - (re)starting it."
+      start_terminal
+    fi
+  else
+    if [ -n "$TERM_PID" ]; then
+      log "No MT5 connection configured (dashboard Disconnect or not set yet) - terminal stopped."
+      stop_terminal
+      LAST_SIG=""
+    fi
+  fi
+  sleep 30
+done

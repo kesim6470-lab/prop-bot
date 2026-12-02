@@ -1,0 +1,89 @@
+# PropBot MT5 terminal — headless MetaTrader 5 under Wine, for Railway.
+#
+# Build context = THIS folder (set the Railway service Root Directory to
+# "mt5-terminal"). The PropBot EA source is vendored next to this file as
+# PropBot.mq5 (a copy of ../ea/PropBot.mq5 — keep them in sync).
+#
+# What the build does:
+#   1. Ubuntu 22.04 + Wine (winehq-stable, the same Wine the official
+#      MetaQuotes "mt5linux" script installs) + Xvfb for a virtual display.
+#   2. Creates a Wine prefix at /opt/mt5/wineprefix.
+#   3. Downloads MetaQuotes' official MT5 installer (mt5setup.exe, the same
+#      payload the mt5linux script fetches) and installs the terminal into
+#      the prefix at build time.
+#   4. Copies PropBot.mq5 into MQL5/Experts and tries to compile it to
+#      PropBot.ex5 with MetaEditor (best effort — see README if it fails).
+#
+# At runtime the entrypoint copies this prefix onto the /data volume on
+# first boot and runs everything from there, so the MT5 login, settings
+# (incl. the WebRequest whitelist) and the EA survive redeploys/restarts.
+
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    WINEARCH=win64 \
+    WINEDEBUG=-all \
+    WINEPREFIX=/opt/mt5/wineprefix \
+    DISPLAY=:99
+
+# --- Wine (winehq stable) + virtual display + helpers ---------------------
+RUN dpkg --add-architecture i386 \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates wget gnupg xvfb x11vnc cabextract unzip fonts-liberation curl jq \
+ && mkdir -pm755 /etc/apt/keyrings \
+ && wget -O /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key \
+ && wget -NP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/ubuntu/dists/jammy/winehq-jammy.sources \
+ && apt-get update \
+ && apt-get install -y --install-recommends winehq-stable \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/mt5
+
+# --- Create the Wine prefix ------------------------------------------------
+RUN Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 & \
+    sleep 2; \
+    wineboot --init; \
+    wineserver -w; \
+    pkill Xvfb || true
+
+# --- Install MetaTrader 5 (official MetaQuotes installer) ------------------
+# The installer is GUI-driven; under Xvfb it installs largely unattended.
+# We poll for terminal64.exe instead of trusting the installer's exit code.
+RUN wget -q -O /opt/mt5/mt5setup.exe \
+      https://download.mql5.com/cdn/web/metaquotes.ltd/mt5/mt5setup.exe \
+ && Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 & \
+    sleep 2; \
+    (wine /opt/mt5/mt5setup.exe >/dev/null 2>&1 &); \
+    for i in $(seq 1 120); do \
+      if [ -f "$WINEPREFIX/drive_c/Program Files/MetaTrader 5/terminal64.exe" ]; then break; fi; \
+      sleep 5; \
+    done; \
+    sleep 10; \
+    pkill -f mt5setup.exe || true; wineserver -k || true; pkill Xvfb || true; \
+    test -f "$WINEPREFIX/drive_c/Program Files/MetaTrader 5/terminal64.exe"
+
+# --- PropBot EA: copy source in, compile best-effort -----------------------
+COPY PropBot.mq5 "/tmp/PropBot.mq5"
+RUN MT5DIR="$WINEPREFIX/drive_c/Program Files/MetaTrader 5"; \
+    mkdir -p "$MT5DIR/MQL5/Experts" "$MT5DIR/MQL5/Presets"; \
+    cp /tmp/PropBot.mq5 "$MT5DIR/MQL5/Experts/PropBot.mq5"; \
+    Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 & \
+    sleep 2; \
+    wine "$MT5DIR/metaeditor64.exe" \
+      /compile:"C:\\Program Files\\MetaTrader 5\\MQL5\\Experts\\PropBot.mq5" \
+      /log:"C:\\compile.log" >/dev/null 2>&1 || true; \
+    wineserver -k || true; pkill Xvfb || true; \
+    if [ -f "$MT5DIR/MQL5/Experts/PropBot.ex5" ]; then \
+      echo "PropBot.ex5 compiled OK"; \
+    else \
+      echo "WARNING: PropBot.ex5 not produced at build time - entrypoint retries, or compile once via MetaEditor over VNC (see README)"; \
+    fi
+
+COPY entrypoint.sh /opt/mt5/entrypoint.sh
+COPY startup.ini.template /opt/mt5/startup.ini.template
+RUN chmod +x /opt/mt5/entrypoint.sh
+
+VOLUME ["/data"]
+
+ENTRYPOINT ["/opt/mt5/entrypoint.sh"]
