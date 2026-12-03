@@ -104,6 +104,12 @@ dialog_watchdog() {
       if [ "$w" -le 900 ] && [ "$h" -le 500 ]; then
         name="$(xdotool getwindowname "$wid" 2>/dev/null)"
         case "$name" in *Desktop*|*desktop*) continue ;; esac
+        case "$name" in
+          Wine|MetaTrader\ 5\ Setup*|Welcome\ to\ LiveUpdate|terminal64.exe) ;;
+          *) cnt=$(( ${seen_count[$wid]:-0} + 1 )); seen_count[$wid]=$cnt
+             [ "$cnt" = "1" ] && log "Watchdog: window '$name' (${w}x${h}) is not a known installer dialog - NOT clicking it."
+             continue ;;
+        esac
         if [ -z "$name" ]; then
           cnt=$(( ${seen_count[$wid]:-0} + 1 )); seen_count[$wid]=$cnt
           [ "$cnt" = "1" ] && log "Watchdog: unnamed window (${w}x${h}) seen - NOT clicking it (could be the login prompt)."
@@ -145,6 +151,7 @@ log "Dialog watchdog running."
 relay_loop() {
   local f base id method path body resp status tmp
   while true; do
+    [ -f "$TERMINAL_DIR/MQL5/Files/propbot_bridge_on.txt" ] || printf 'on\n' > "$TERMINAL_DIR/MQL5/Files/propbot_bridge_on.txt" 2>/dev/null || true
     for f in "$TERMINAL_DIR/MQL5/Files/"pb_req_*.txt; do
       [ -f "$f" ] || continue
       base="$(basename "$f" .txt)"; id="${base#pb_req_}"
@@ -376,8 +383,6 @@ BISECT_DONE=0
 NEED_SECOND_START=0
 SECOND_START_AT=0
 SECOND_START_SHOT=0
-RECON_AT=0
-RECON_DONE=0
 run_bisect() {
   local blogin="$1" style title hits cmdline
   for style in B A C; do
@@ -452,11 +457,12 @@ while true; do
     TPROCS="$(pgrep -af terminal64.exe 2>/dev/null | wc -l)"
     WINS="$(for wid in $(xdotool search --onlyvisible . 2>/dev/null); do xdotool getwindowname "$wid" 2>/dev/null; done | sort -u | tr '\n' ';')"
     LOGINVENT="$(ls -la "$TERMINAL_DIR/logs/" "$TERMINAL_DIR/Logs/" "$TERMINAL_DIR/MQL5/logs/" "$TERMINAL_DIR/MQL5/Logs/" 2>/dev/null | grep -v '^total\|^d' | awk '{print $5, $9}' | tr '\n' ';')"
+    BRIDGEINV="$(ls "$TERMINAL_DIR/MQL5/Files/" 2>/dev/null | tr '\n' ';')"
     NETL="$(iconv -f UTF-16LE -t UTF-8 "$TERMINAL_DIR/logs/"*.log "$TERMINAL_DIR/Logs/"*.log 2>/dev/null | grep -aiE 'authoriz|connect|login|invalid|failed' | tail -n 2 | tr '\n' ';')"
     JFILE="$(ls -t "$TERMINAL_DIR/logs/"*.log "$TERMINAL_DIR/Logs/"*.log 2>/dev/null | head -1)"
     JAGE="?"
     [ -n "$JFILE" ] && JAGE=$(( $(date +%s) - $(stat -c %Y "$JFILE" 2>/dev/null || echo "$(date +%s)") ))
-    log "STATE: terminal_procs=$TPROCS windows=[$WINS] journals=[$LOGINVENT] journal_age_s=$JAGE net=[$NETL] ex5=$([ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && echo yes || echo NO) stdlib=$([ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && echo yes || echo NO)"
+    log "STATE: terminal_procs=$TPROCS windows=[$WINS] journals=[$LOGINVENT] journal_age_s=$JAGE net=[$NETL] bridge_files=[$BRIDGEINV] ex5=$([ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && echo yes || echo NO) stdlib=$([ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && echo yes || echo NO)"
     find "$TERMINAL_DIR" -name '*.log' -mmin -60 2>/dev/null | head -3 | while IFS= read -r al; do
       log "ANY-LOG $al:"
       iconv -f UTF-16LE -t UTF-8 "$al" 2>/dev/null | tail -n 3 | sed 's/^/  /' || true
@@ -490,7 +496,6 @@ while true; do
   if [ "$NEED_SECOND_START" = "1" ] && [ "$(date +%s)" -ge "$SECOND_START_AT" ] && [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -n "$TERM_PID" ]; then
     NEED_SECOND_START=0
     SECOND_START_SHOT=$(( $(date +%s) + 60 ))
-    RECON_AT=$(( $(date +%s) + 120 ))
     log "Post-login restart: first login done and symbols cached - restarting so [StartUp] opens XAUUSD and attaches the EA."
     stop_terminal
     sleep 2
@@ -515,41 +520,6 @@ while true; do
           echo "SHOT_B64_END"
         fi
       fi
-    fi
-  fi
-  if [ "$RECON_AT" != "0" ] && [ "$RECON_DONE" = "0" ] && [ "$(date +%s)" -ge "$RECON_AT" ]; then
-    RECON_DONE=1
-    log "RECON: Config dir: $(ls -la "$TERMINAL_DIR/Config/" 2>/dev/null | awk '{print $5, $9}' | tr '\n' ';')"
-    for ini in "$TERMINAL_DIR/Config/"*.ini; do
-      [ -f "$ini" ] || continue
-      iconv -f UTF-16LE -t UTF-8 "$ini" 2>/dev/null | grep -aiE 'webrequest|expert|allow|url' | head -20 | while IFS= read -r line; do log "CONFIG-DUMP $(basename "$ini"): $line"; done
-    done
-    TINI="$TERMINAL_DIR/Config/terminal.ini"
-    if [ -f "$TINI" ]; then
-      LINES="$(iconv -f UTF-16LE -t UTF-8 "$TINI" 2>/dev/null | wc -l)"
-      log "RECON: terminal.ini has $LINES lines; sections: $(iconv -f UTF-16LE -t UTF-8 "$TINI" 2>/dev/null | grep -a '^\[' | tr '\n' ';')"
-    fi
-    # Options dialog screenshot (open, shoot, close - no clicks yet).
-    MWID2="$(xdotool search --name 'Exness' 2>/dev/null | head -1)"
-    if [ -n "$MWID2" ]; then
-      xdotool windowactivate --sync "$MWID2" 2>/dev/null || true
-      xdotool key --window "$MWID2" ctrl+o 2>/dev/null || true
-      sleep 3
-      OWID="$(xdotool search --name 'Options' 2>/dev/null | head -1)"
-      log "RECON: Options window id: ${OWID:-none}; all windows: $(for w in $(xdotool search --onlyvisible . 2>/dev/null); do xdotool getwindowname "$w" 2>/dev/null; done | sort -u | tr '\n' ';')"
-      if [ -n "$OWID" ] && command -v xwd >/dev/null 2>&1; then
-        xwd -silent -id "$OWID" -out /tmp/opts.xwd 2>/dev/null || true
-        if [ -s /tmp/opts.xwd ] && command -v convert >/dev/null 2>&1; then
-          convert xwd:/tmp/opts.xwd png:/tmp/opts.png 2>/dev/null || true
-          if [ -s /tmp/opts.png ]; then
-            log "Options dialog capture:"
-            echo "OSHOT_B64_BEGIN"
-            base64 -w 76 /tmp/opts.png | awk '{printf "OSHOT%04d:%s\n", NR, $0}'
-            echo "OSHOT_B64_END"
-          fi
-        fi
-      fi
-      xdotool key Escape 2>/dev/null || true
     fi
   fi
   if [ "$EX5_MISSING_AT_START" = "1" ] && [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -n "$TERM_PID" ]; then
