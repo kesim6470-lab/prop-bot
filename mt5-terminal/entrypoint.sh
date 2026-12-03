@@ -356,6 +356,21 @@ while true; do
       LAST_SIG=""
     fi
   fi
+  # Heartbeat + state dump every 4th cycle (~2 min): is the terminal
+  # process alive, what windows exist (the main window's title shows
+  # the account once logged in), and what journals exist anywhere.
+  CYCLE_N=$(( ${CYCLE_N:-0} + 1 ))
+  if [ $((CYCLE_N % 4)) -eq 1 ]; then
+    TPROCS="$(pgrep -af terminal64.exe 2>/dev/null | wc -l)"
+    WINS="$(for wid in $(xdotool search --onlyvisible . 2>/dev/null); do xdotool getwindowname "$wid" 2>/dev/null; done | sort -u | tr '\n' ';')"
+    LOGINVENT="$(ls -la "$TERMINAL_DIR/Logs/" "$TERMINAL_DIR/MQL5/Logs/" 2>/dev/null | grep -v '^total\|^d' | awk '{print $5, $9}' | tr '\n' ';')"
+    log "STATE: terminal_procs=$TPROCS windows=[$WINS] journals=[$LOGINVENT] ex5=$([ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && echo yes || echo NO) stdlib=$([ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && echo yes || echo NO)"
+    ANYLOG="$(find "$TERMINAL_DIR" -name '*.log' -mmin -60 2>/dev/null | head -3)"
+    for al in $ANYLOG; do
+      log "ANY-LOG $al:"
+      iconv -f UTF-16LE -t UTF-8 "$al" 2>/dev/null | tail -n 3 | sed 's/^/  /' || true
+    done
+  fi
   # Deferred EA compile: never blocks the supervisor; retried at most
   # every 10 minutes until PropBot.ex5 exists. The running terminal
   # unpacks the stdlib this compile needs.
