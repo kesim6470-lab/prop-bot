@@ -260,11 +260,7 @@ cp /opt/mt5/PropBot.mq5 "$TERMINAL_DIR/MQL5/Experts/PropBot.mq5"
 # Input names are the EA's real ones (ea/PropBot.mq5):
 #   InpBackendURL, InpApiKey, InpTelemetrySeconds
 mkdir -p "$TERMINAL_DIR/MQL5/Presets"
-cat > "$TERMINAL_DIR/MQL5/Presets/PropBot.set" <<EOF
-InpBackendURL=$BACKEND_URL
-InpApiKey=$BOT_API_KEY
-InpTelemetrySeconds=60
-EOF
+{ printf '\xff\xfe'; printf 'InpBackendURL=%s\r\nInpApiKey=%s\r\nInpTelemetrySeconds=60\r\n' "$BACKEND_URL" "$BOT_API_KEY" | iconv -f UTF-8 -t UTF-16LE; } > "$TERMINAL_DIR/MQL5/Presets/PropBot.set"
 log "Wrote EA preset: InpBackendURL=$BACKEND_URL (key hidden), poll 60s"
 
 # ------------------------------------------------- terminal connection ----
@@ -286,9 +282,12 @@ write_ini() {
       /opt/mt5/startup.ini.template > "$tmp_ini"
   esc_pw="$(printf '%s' "$password" | sed 's/[&|\\]/\\&/g')"
   sed -i "s|__MT5_PASSWORD__|$esc_pw|g" "$tmp_ini"
-  # MT5 config files are UTF-16LE; convert so the terminal reliably reads it.
+  # MT5 config files are UTF-16LE *WITH BOM*; iconv's UTF-16LE target
+  # writes NO BOM and MT5 silently ignores such a file (the terminal
+  # then opens its default chart, no login - rounds 7-10). Prepend the
+  # BOM bytes explicitly.
   if command -v iconv >/dev/null 2>&1; then
-    iconv -f UTF-8 -t UTF-16LE "$tmp_ini" > "$TERMINAL_DIR/startup.ini"
+    { printf '\xff\xfe'; iconv -f UTF-8 -t UTF-16LE "$tmp_ini"; } > "$TERMINAL_DIR/startup.ini"
   else
     cp "$tmp_ini" "$TERMINAL_DIR/startup.ini"
   fi
@@ -363,10 +362,9 @@ while true; do
   if [ $((CYCLE_N % 4)) -eq 1 ]; then
     TPROCS="$(pgrep -af terminal64.exe 2>/dev/null | wc -l)"
     WINS="$(for wid in $(xdotool search --onlyvisible . 2>/dev/null); do xdotool getwindowname "$wid" 2>/dev/null; done | sort -u | tr '\n' ';')"
-    LOGINVENT="$(ls -la "$TERMINAL_DIR/Logs/" "$TERMINAL_DIR/MQL5/Logs/" 2>/dev/null | grep -v '^total\|^d' | awk '{print $5, $9}' | tr '\n' ';')"
+    LOGINVENT="$(ls -la "$TERMINAL_DIR/logs/" "$TERMINAL_DIR/Logs/" "$TERMINAL_DIR/MQL5/logs/" "$TERMINAL_DIR/MQL5/Logs/" 2>/dev/null | grep -v '^total\|^d' | awk '{print $5, $9}' | tr '\n' ';')"
     log "STATE: terminal_procs=$TPROCS windows=[$WINS] journals=[$LOGINVENT] ex5=$([ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && echo yes || echo NO) stdlib=$([ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && echo yes || echo NO)"
-    ANYLOG="$(find "$TERMINAL_DIR" -name '*.log' -mmin -60 2>/dev/null | head -3)"
-    for al in $ANYLOG; do
+    find "$TERMINAL_DIR" -name '*.log' -mmin -60 2>/dev/null | head -3 | while IFS= read -r al; do
       log "ANY-LOG $al:"
       iconv -f UTF-16LE -t UTF-8 "$al" 2>/dev/null | tail -n 3 | sed 's/^/  /' || true
     done
@@ -404,11 +402,11 @@ while true; do
   # Show the terminal's own journal (login result) and the EA's journal
   # (init result, WebRequest errors) in the deploy log - together they
   # are the only window into the terminal.
-  TERM_LOG="$(ls -t "$TERMINAL_DIR/Logs/"*.log 2>/dev/null | head -1)"
+  TERM_LOG="$(ls -t "$TERMINAL_DIR/logs/"*.log "$TERMINAL_DIR/Logs/"*.log 2>/dev/null | head -1)"
   if [ -n "$TERM_LOG" ] && command -v iconv >/dev/null 2>&1; then
     iconv -f UTF-16LE -t UTF-8 "$TERM_LOG" 2>/dev/null | tail -n 4 | sed 's/^/TERM-LOG: /' || true
   fi
-  LATEST_LOG="$(ls -t "$TERMINAL_DIR/MQL5/Logs/"*.log 2>/dev/null | head -1)"
+  LATEST_LOG="$(ls -t "$TERMINAL_DIR/MQL5/logs/"*.log "$TERMINAL_DIR/MQL5/Logs/"*.log 2>/dev/null | head -1)"
   if [ -n "$LATEST_LOG" ] && command -v iconv >/dev/null 2>&1; then
     iconv -f UTF-16LE -t UTF-8 "$LATEST_LOG" 2>/dev/null | tail -n 6 | sed 's/^/EA-LOG: /' || true
   fi
