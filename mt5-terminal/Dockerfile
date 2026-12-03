@@ -61,7 +61,9 @@ RUN Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 & \
 # appeared, installer output was discarded so nothing explained why).
 RUN wget -q -O /opt/mt5/mt5setup.exe \
       https://download.mql5.com/cdn/web/metaquotes.ltd/mt5/mt5setup.exe \
- && ls -la /opt/mt5/mt5setup.exe
+ && ls -la /opt/mt5/mt5setup.exe \
+  && file /opt/mt5/mt5setup.exe \
+   && wine --version
 # Installer run, round 2 (Railway build 2026-12-03 07:09): the download
 # raced no longer, but the installer log held a single line —
 # "error: XDG_RUNTIME_DIR not set in the environment" — and terminal64.exe
@@ -71,9 +73,13 @@ RUN wget -q -O /opt/mt5/mt5setup.exe \
 # it and polling.
 RUN mkdir -p /tmp/runtime-root && chmod 700 /tmp/runtime-root
 ENV XDG_RUNTIME_DIR=/tmp/runtime-root
+# Round 3 (build 2026-12-03 07:38): with XDG set, wine exited in ~5s with
+# a COMPLETELY EMPTY log — because the image sets WINEDEBUG=-all, which
+# suppresses every Wine diagnostic. This run overrides WINEDEBUG for the
+# installer only (err,seh) so the build log finally shows why it dies.
 RUN Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 & \
     sleep 2; \
-    timeout 900 wine /opt/mt5/mt5setup.exe >/tmp/mt5-install.log 2>&1 || true; \
+    WINEDEBUG=err,seh timeout 900 wine /opt/mt5/mt5setup.exe >/tmp/mt5-install.log 2>&1 || true; \
     sleep 5; \
     wineserver -k || true; pkill Xvfb || true; \
     echo "---- mt5setup output ----"; cat /tmp/mt5-install.log || true; \
