@@ -25,7 +25,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DISPLAY=:99 \
     XDG_RUNTIME_DIR=/tmp/runtime-root
 
-# --- Wine (winehq stable) + virtual display + helpers ---------------------
+# --- Wine (PINNED 8.0.2) + virtual display + helpers -----------------------
+# Wine is pinned to 8.0.2, the generation every working MT5 image
+# effectively runs: under Wine 11 the MT5 installer trips its own
+# anti-debug protection and blocks forever on a hidden dialog -
+# "A debugger has been found running in your system. Please, unload it
+# from memory and restart the program." (captured via +msgbox tracing,
+# 2026-12-03). Do not unpin without re-testing the installer.
 RUN dpkg --add-architecture i386 \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -35,7 +41,8 @@ RUN dpkg --add-architecture i386 \
  && wget -O /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key \
  && wget -NP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/ubuntu/dists/jammy/winehq-jammy.sources \
  && apt-get update \
- && apt-get install -y --install-recommends winehq-stable \
+ && apt-get install -y --install-recommends winehq-stable=8.0.2~jammy-1 wine-stable=8.0.2~jammy-1 \
+ && wine --version \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/mt5

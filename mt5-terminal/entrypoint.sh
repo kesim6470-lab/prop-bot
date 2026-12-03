@@ -88,7 +88,9 @@ fi
 # and verify — never proceed on a broken prefix.
 ensure_prefix() {
   local k32="$WINEPREFIX/drive_c/windows/system32/kernel32.dll"
-  if [ -f "$k32" ]; then return 0; fi
+  local stamp="$WINEPREFIX/.wine-version" cur_ver
+  cur_ver="$(wine --version 2>/dev/null || echo unknown)"
+  if [ -f "$k32" ] && [ -f "$stamp" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$cur_ver" ]; then return 0; fi
   log "Wine prefix missing/broken - (re)creating it..."
   local try
   for try in 1 2; do
@@ -97,7 +99,7 @@ ensure_prefix() {
     mkdir -p "$WINEPREFIX"
     WINEDLLOVERRIDES=mscoree=d WINEDEBUG=err timeout 240 wineboot --init || true
     sleep 3; wineserver -k >/dev/null 2>&1 || true; sleep 2
-    if [ -f "$k32" ]; then log "Wine prefix OK."; return 0; fi
+    if [ -f "$k32" ]; then echo "$cur_ver" > "$stamp"; log "Wine prefix OK ($cur_ver)."; return 0; fi
     log "Prefix still broken after init attempt $try."
   done
   return 1
@@ -108,10 +110,11 @@ install_mt5() {
   ensure_prefix || return 1
   wine reg add "HKCU\\Software\\Wine" /v Version /t REG_SZ /d win10 /f || true
   wine reg add "HKCU\\Software\\Wine\\Drivers" /v Graphics /d x11 /f || true
+  wine reg delete "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug" /f || true
   wineserver -k || true; sleep 2
   if [ ! -d "$WINEPREFIX/drive_c/windows/mono" ]; then
-    log "Installing Wine Mono 10.4.1 (paired with Wine 11)..."
-    if wget -q -O /tmp/wine-mono.msi https://dl.winehq.org/wine/wine-mono/10.4.1/wine-mono-10.4.1-x86.msi; then
+    log "Installing Wine Mono 8.0.0 (paired with Wine 8)..."
+    if wget -q -O /tmp/wine-mono.msi https://dl.winehq.org/wine/wine-mono/8.0.0/wine-mono-8.0.0-x86.msi; then
       WINEDLLOVERRIDES=mscoree=d timeout 600 wine msiexec /i /tmp/wine-mono.msi /qn || true
     else
       log "WARNING: Wine Mono download failed - continuing without it."
