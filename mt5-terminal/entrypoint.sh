@@ -339,6 +339,14 @@ write_ini() {
   else
     cp "$tmp_ini" "$TERMINAL_DIR/startup.ini"
   fi
+  # Also place the same login as mt5.ini in the terminal root - the
+  # standing configuration the terminal reads natively at start (the
+  # hudsonventura headless-MT5 mechanism), not only the /config one-shot.
+  if command -v iconv >/dev/null 2>&1; then
+    { printf '\xff\xfe'; iconv -f UTF-8 -t UTF-16LE "$tmp_ini"; } > "$TERMINAL_DIR/mt5.ini" 2>/dev/null || true
+  else
+    cp "$tmp_ini" "$TERMINAL_DIR/mt5.ini" 2>/dev/null || true
+  fi
   chmod 600 "$TERMINAL_DIR/startup.ini"
   rm -f "$tmp_ini"
   log "Wrote startup.ini (login=$login, server=$server, symbol=$MT5_SYMBOL, period=$MT5_PERIOD)"

@@ -17,7 +17,7 @@
 Login=__MT5_LOGIN__
 Password=__MT5_PASSWORD__
 Server=__MT5_SERVER__
-KeepPrivate=1
+KeepPrivate=0
 
 [StartUp]
 Expert=PropBot
