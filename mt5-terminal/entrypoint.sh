@@ -21,6 +21,11 @@
 #      /portable mode; when it changes, restarts the terminal with the new
 #      one; when it is removed (Disconnect), stops the terminal.
 #
+# NOTE: every Wine call uses wine64, never wine. In the Wine 8 packages
+# the plain `wine` loader is a 32-bit binary that the Railway builder
+# cannot execute at all ("Exec format error"); wine64 is native 64-bit
+# and this prefix is win64 anyway.
+#
 # No credentials are baked into the image or this script. The MT5 password
 # exists only in the backend's encrypted store, in this process's memory,
 # and in the generated startup.ini on the /data volume (chmod 600).
@@ -89,7 +94,7 @@ fi
 ensure_prefix() {
   local k32="$WINEPREFIX/drive_c/windows/system32/kernel32.dll"
   local stamp="$WINEPREFIX/.wine-version" cur_ver
-  cur_ver="$(wine --version 2>/dev/null || echo unknown)"
+  cur_ver="$(wine64 --version 2>/dev/null || echo unknown)"
   if [ -f "$k32" ] && [ -f "$stamp" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$cur_ver" ]; then return 0; fi
   log "Wine prefix missing/broken - (re)creating it..."
   local try
@@ -97,7 +102,7 @@ ensure_prefix() {
     wineserver -k >/dev/null 2>&1 || true
     rm -rf "$WINEPREFIX"
     mkdir -p "$WINEPREFIX"
-    WINEDLLOVERRIDES=mscoree=d WINEDEBUG=err timeout 240 wineboot --init || true
+    WINEDLLOVERRIDES=mscoree=d WINEDEBUG=err timeout 240 wine64 wineboot --init || true
     sleep 3; wineserver -k >/dev/null 2>&1 || true; sleep 2
     if [ -f "$k32" ]; then echo "$cur_ver" > "$stamp"; log "Wine prefix OK ($cur_ver)."; return 0; fi
     log "Prefix still broken after init attempt $try."
@@ -108,14 +113,14 @@ ensure_prefix() {
 install_mt5() {
   log "Installing MT5 into the /data prefix (one-time)..."
   ensure_prefix || return 1
-  wine reg add "HKCU\\Software\\Wine" /v Version /t REG_SZ /d win10 /f || true
-  wine reg add "HKCU\\Software\\Wine\\Drivers" /v Graphics /d x11 /f || true
-  wine reg delete "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug" /f || true
+  wine64 reg add "HKCU\\Software\\Wine" /v Version /t REG_SZ /d win10 /f || true
+  wine64 reg add "HKCU\\Software\\Wine\\Drivers" /v Graphics /d x11 /f || true
+  wine64 reg delete "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug" /f || true
   wineserver -k || true; sleep 2
   if [ ! -d "$WINEPREFIX/drive_c/windows/mono" ]; then
     log "Installing Wine Mono 8.0.0 (paired with Wine 8)..."
     if wget -q -O /tmp/wine-mono.msi https://dl.winehq.org/wine/wine-mono/8.0.0/wine-mono-8.0.0-x86.msi; then
-      WINEDLLOVERRIDES=mscoree=d timeout 600 wine msiexec /i /tmp/wine-mono.msi /qn || true
+      WINEDLLOVERRIDES=mscoree=d timeout 600 wine64 msiexec /i /tmp/wine-mono.msi /qn || true
     else
       log "WARNING: Wine Mono download failed - continuing without it."
     fi
@@ -128,10 +133,10 @@ install_mt5() {
   # like the working MT5 images have - a bare Xvfb leaves GUI dialogs
   # with nowhere to go.
   log "Starting Wine desktop session..."
-  ( wine explorer /desktop=PropBot,1280x800 >/dev/null 2>&1 & )
+  ( wine64 explorer /desktop=PropBot,1280x800 >/dev/null 2>&1 & )
   sleep 5
   log "Running the MT5 installer unattended (/auto)..."
-  ( WINEDEBUG=err,+msgbox wine /tmp/mt5setup.exe /auto >/tmp/mt5-install.log 2>&1 & )
+  ( WINEDEBUG=err,+msgbox wine64 /tmp/mt5setup.exe /auto >/tmp/mt5-install.log 2>&1 & )
   # Poll with telemetry. Attempts 1-2 (2026-12-03) hung the full 900s:
   # the installer's ONLY output was an NtRaiseHardError stub line - it
   # raises a Windows hard-error dialog and waits on it forever. So:
@@ -187,7 +192,7 @@ mkdir -p "$TERMINAL_DIR/MQL5/Experts"
 cp /opt/mt5/PropBot.mq5 "$TERMINAL_DIR/MQL5/Experts/PropBot.mq5"
 if [ ! -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ]; then
   log "First terminal launch to unpack MQL5 libraries..."
-  wine "$TERMINAL_EXE" /portable >/tmp/mt5-first-launch.log 2>&1 &
+  wine64 "$TERMINAL_EXE" /portable >/tmp/mt5-first-launch.log 2>&1 &
   for i in $(seq 1 60); do [ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && break; sleep 5; done
   wineserver -k || true; sleep 3
 fi
@@ -236,7 +241,7 @@ write_ini() {
 # ------------------------------------------------------- compile fallback ---
 if [ ! -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -f "$TERMINAL_DIR/metaeditor64.exe" ]; then
   log "PropBot.ex5 missing - trying MetaEditor compile..."
-  wine "$TERMINAL_DIR/metaeditor64.exe" \
+  wine64 "$TERMINAL_DIR/metaeditor64.exe" \
     /compile:"$WIN_TERMINAL_DIR\\MQL5\\Experts\\PropBot.mq5" \
     /log:"C:\\compile.log" >/dev/null 2>&1 || true
   wineserver -k || true
@@ -258,7 +263,7 @@ log "Supervisor up: polling $BACKEND_URL/api/terminal/config every 30s for the o
 
 start_terminal() {
   log "Starting MT5 terminal (portable, startup.ini)..."
-  wine "$TERMINAL_EXE" /portable /config:"$WIN_TERMINAL_DIR\\startup.ini" &
+  wine64 "$TERMINAL_EXE" /portable /config:"$WIN_TERMINAL_DIR\\startup.ini" &
   TERM_PID=$!
 }
 

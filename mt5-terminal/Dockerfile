@@ -42,7 +42,7 @@ RUN dpkg --add-architecture i386 \
  && wget -NP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/ubuntu/dists/jammy/winehq-jammy.sources \
  && apt-get update \
  && apt-get install -y --install-recommends winehq-stable=8.0.2~jammy-1 wine-stable=8.0.2~jammy-1 wine-stable-amd64=8.0.2~jammy-1 wine-stable-i386=8.0.2~jammy-1 \
- && wine --version \
+ && wine64 --version \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/mt5
