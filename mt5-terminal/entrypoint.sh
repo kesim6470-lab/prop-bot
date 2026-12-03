@@ -53,7 +53,14 @@ WIN_TERMINAL_DIR='C:\Program Files\MetaTrader 5'
 [ -n "$BOT_API_KEY" ] || log "WARNING: BOT_API_KEY is empty - the EA will be rejected by the backend (401) until it is set."
 
 # ------------------------------------------------------- persistent volume --
+# NOTE: the prefix lives in the CONTAINER filesystem (/opt), not on the
+# Railway volume: the trial volume is far too small for a Wine prefix +
+# MT5 (~2.5GB) - round 6 proved it with "No space left on device" on
+# every write. Container disk holds it fine (proved in round 4c); the
+# cost is a reinstall on redeploy, which the supervisor-first flow
+# absorbs. The /data volume stays attached but unused for now.
 mkdir -p /data "$WINEPREFIX"
+log "Disk space: $(df -h /opt /data 2>/dev/null | tail -n +2 | tr '\n' ' ')" 
 
 # -------------------------------------------------------------- display -----
 # Clear any stale X lock/socket first: build steps may have committed them

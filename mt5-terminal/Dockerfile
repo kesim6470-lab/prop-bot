@@ -21,7 +21,7 @@ FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive \
     WINEARCH=win64 \
     WINEDEBUG=-all \
-    WINEPREFIX=/data/wineprefix \
+    WINEPREFIX=/opt/mt5/wineprefix \
     DISPLAY=:99 \
     XDG_RUNTIME_DIR=/tmp/runtime-root
 
