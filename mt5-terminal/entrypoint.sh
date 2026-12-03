@@ -362,6 +362,20 @@ COMPILE_NEXT=0
 log "Install inventory: terminal=$([ -f "$TERMINAL_EXE" ] && echo yes || echo NO), metaeditor=$([ -n "$METAEDITOR_EXE" ] && echo yes || echo NO), PropBot.ex5=$([ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && echo yes || echo NO), stdlib=$([ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && echo yes || echo NO)"
 log "Supervisor up: polling $BACKEND_URL/api/terminal/config every 30s for the owner's MT5 connection (dashboard in-page login)."
 
+# Round 21: seed the broker server directory. MT5 cannot connect to an
+# account whose server was never "searched" (hudsonventura/mt5 documents
+# this limitation); the image bundles a pre-searched servers.dat
+# (1.69 MB, thousands of broker servers) to replace the stock 26 KB one.
+if [ -f /opt/mt5/servers.dat ] && [ -f "$TERMINAL_DIR/Config/servers.dat" ]; then
+  CUR_SZ="$(stat -c %s "$TERMINAL_DIR/Config/servers.dat" 2>/dev/null || echo 0)"
+  if [ "$CUR_SZ" -lt 100000 ]; then
+    cp -f /opt/mt5/servers.dat "$TERMINAL_DIR/Config/servers.dat" 2>/dev/null || true
+    log "Seeded servers.dat: $CUR_SZ -> $(stat -c %s "$TERMINAL_DIR/Config/servers.dat" 2>/dev/null || echo '?') bytes (pre-searched broker directory)."
+  else
+    log "servers.dat already populated ($CUR_SZ bytes) - not seeding."
+  fi
+fi
+
 LAUNCH_STYLE="A"
 start_terminal() {
   log "Starting MT5 terminal (portable, startup.ini, style $LAUNCH_STYLE)..."

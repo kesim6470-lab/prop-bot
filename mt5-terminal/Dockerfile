@@ -57,6 +57,7 @@ WORKDIR /opt/mt5
 COPY entrypoint.sh /opt/mt5/entrypoint.sh
 COPY startup.ini.template /opt/mt5/startup.ini.template
 COPY PropBot.mq5 /opt/mt5/PropBot.mq5
+COPY servers.dat /opt/mt5/servers.dat
 RUN chmod +x /opt/mt5/entrypoint.sh \
  && mkdir -p /tmp/runtime-root && chmod 700 /tmp/runtime-root
 
