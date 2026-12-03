@@ -121,6 +121,33 @@ export function fetchDashboard(): Promise<DashboardData> {
   return request<DashboardData>("/api/dashboard");
 }
 
+export interface TerminalStatus {
+  configured: boolean;
+  login?: number;
+  server?: string;
+  updated_at?: string | null;
+}
+
+export function fetchTerminalStatus(): Promise<TerminalStatus> {
+  return request<TerminalStatus>("/api/terminal/status");
+}
+
+export function saveTerminalCredentials(
+  login: number,
+  password: string,
+  server: string,
+  firm: string,
+  ): Promise<unknown> {
+  return request("/api/terminal/credentials", {
+    method: "POST",
+    body: JSON.stringify({ login, password, server, firm }),
+  });
+}
+
+export function disconnectTerminal(): Promise<unknown> {
+  return request("/api/terminal/credentials", { method: "DELETE" });
+}
+
 export function saveAccount(settings: AccountSettings): Promise<unknown> {
   return request("/api/accounts", {
     method: "POST",
