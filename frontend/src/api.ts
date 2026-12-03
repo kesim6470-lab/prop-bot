@@ -137,7 +137,7 @@ export function saveTerminalCredentials(
   password: string,
   server: string,
   firm: string,
-  ): Promise<unknown> {
+): Promise<unknown> {
   return request("/api/terminal/credentials", {
     method: "POST",
     body: JSON.stringify({ login, password, server, firm }),

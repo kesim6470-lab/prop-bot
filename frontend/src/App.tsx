@@ -10,13 +10,16 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   clearSession,
+  disconnectTerminal,
   fetchAuthStatus,
   fetchDashboard,
+  fetchTerminalStatus,
   getSessionToken,
   getSessionUser,
   killAccount,
   login,
   saveAccount,
+  saveTerminalCredentials,
   setupLogin,
 } from "./api";
 import type { Account, DashboardData, Position, Trade } from "./types";
@@ -174,6 +177,147 @@ function SettingsForm({ account }: { account: Account }) {
       </button>
       <span className="hint">Empty = EA uses its local inputs.</span>
     </div>
+  );
+}
+
+function Mt5ConnectForm({ onSaved }: { onSaved: () => void }) {
+  const [loginId, setLoginId] = useState("");
+  const [password, setPassword] = useState("");
+  const [server, setServer] = useState("");
+  const [firm, setFirm] = useState("");
+  const [status, setStatus] = useState<{
+    configured: boolean;
+    login?: number;
+    server?: string;
+  } | null>(null);
+  const [state, setState] = useState<"idle" | "saving" | "saved" | "error">("idle");
+
+  const refreshStatus = useCallback(async (): Promise<void> => {
+    try {
+      setStatus(await fetchTerminalStatus());
+    } catch {
+      setStatus({ configured: false });
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  const onSave = async (): Promise<void> => {
+    const loginNum = parseInt(loginId, 10);
+    if (!Number.isFinite(loginNum) || !password || !server.trim()) {
+      setState("error");
+      return;
+    }
+    setState("saving");
+    try {
+      await saveTerminalCredentials(loginNum, password, server.trim(), firm.trim());
+      setPassword("");
+      setState("saved");
+      await refreshStatus();
+      onSaved();
+      window.setTimeout(() => setState("idle"), 2500);
+    } catch {
+      setState("error");
+    }
+  };
+
+  const onDisconnect = async (): Promise<void> => {
+    setState("saving");
+    try {
+      await disconnectTerminal();
+      await refreshStatus();
+      onSaved();
+    } finally {
+      setState("idle");
+    }
+  };
+
+  return (
+    <section className="panel connect-panel">
+      <h2>Connect MT5 account — auto trading</h2>
+      <p className="muted">
+        Log in with your real MT5 account, the same as the MT5 app: login ID,
+        password and broker server. The terminal on the server connects with
+        these and the EA trades. Your password is stored encrypted on your
+        own backend — only the terminal can read it, never the page.
+      </p>
+      {status?.configured && (
+        <p className="connect-status">
+          ✅ Connected account: <strong>{status.login}</strong> · {status.server}
+          <span className="hint">
+            The terminal logs in with this automatically. Enter new details
+            below only to change the connection.
+          </span>
+        </p>
+      )}
+      <div className="connect-grid">
+        <label>
+          MT5 login ID
+          <input
+            type="number"
+            value={loginId}
+            placeholder={status?.configured ? String(status.login ?? "") : "e.g. 12345678"}
+            onChange={(e) => setLoginId(e.target.value)}
+          />
+        </label>
+        <label>
+          MT5 password
+          <input
+            type="password"
+            value={password}
+            autoComplete="off"
+            placeholder="Your MT5 account password"
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </label>
+        <label>
+          Broker server
+          <input
+            type="text"
+            value={server}
+            placeholder={status?.configured ? status.server : "e.g. FTMO-Server, Exness-MT5Real"}
+            onChange={(e) => setServer(e.target.value)}
+          />
+        </label>
+        <label>
+          Broker / firm <span className="hint">(optional)</span>
+          <input
+            type="text"
+            value={firm}
+            placeholder="e.g. FTMO, Exness"
+            onChange={(e) => setFirm(e.target.value)}
+          />
+        </label>
+      </div>
+      <div className="connect-actions">
+        <button
+          className="btn"
+          onClick={() => void onSave()}
+          disabled={state === "saving" || !loginId || !password || !server}
+        >
+          {state === "saving"
+            ? "Connecting…"
+            : state === "saved"
+              ? "Connected ✓"
+              : state === "error"
+                ? "Failed — check all three fields and retry"
+                : status?.configured
+                  ? "Update connection"
+                  : "Connect account"}
+        </button>
+        {status?.configured && (
+          <button
+            className="btn btn-danger"
+            onClick={() => void onDisconnect()}
+            disabled={state === "saving"}
+          >
+            Disconnect
+          </button>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -558,10 +702,11 @@ export default function App() {
 
       {data && (
         <>
+          <Mt5ConnectForm onSaved={() => void load()} />
           {data.accounts.length === 0 ? (
             <p className="muted center">
-              No accounts yet. An account appears here automatically the first
-              time its EA sends telemetry.
+              No accounts connected yet. Connect one above — it appears here
+              automatically, and turns LIVE when its EA starts reporting.
             </p>
           ) : (
             <div className="grid">
