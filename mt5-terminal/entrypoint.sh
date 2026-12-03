@@ -116,7 +116,7 @@ if [ ! -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -f "$TERMINAL_DIR/meta
   wine "$TERMINAL_DIR/metaeditor64.exe" \
     /compile:"$WIN_TERMINAL_DIR\\MQL5\\Experts\\PropBot.mq5" \
     /log:"C:\\compile.log" >/dev/null 2>&1 || true
-  wineserver -w || true
+  wineserver -k || true
   if [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ]; then
     log "Compile OK: PropBot.ex5"
   else
