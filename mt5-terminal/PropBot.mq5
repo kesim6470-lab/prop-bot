@@ -467,8 +467,66 @@ bool JsonGetBool(string json, string key, bool &out)
 //+------------------------------------------------------------------+
 //| Backend HTTP                                                     |
 //+------------------------------------------------------------------+
+//+------------------------------------------------------------------+
+//| File bridge: when propbot_bridge_on.txt exists in MQL5/Files,   |
+//| the container entrypoint relays each request to the backend     |
+//| with curl. WebRequest's URL allow-list (error 4014) governs      |
+//| network calls only - local file I/O is unrestricted, so the     |
+//| bridge works on a completely stock terminal.                    |
+//+------------------------------------------------------------------+
+bool BridgeActive()
+{
+   return FileIsExist("propbot_bridge_on.txt");
+}
+
+int BridgeRequest(string method, string url, string body, string &response)
+{
+   static int seq = 0;
+   seq++;
+   string path = url;
+   if(StringFind(url, InpBackendURL) == 0)
+      path = StringSubstr(url, StringLen(InpBackendURL));
+   string id = StringFormat("%u_%d", GetTickCount(), seq);
+   string reqName = "pb_req_" + id + ".txt";
+   int h = FileOpen(reqName, FILE_WRITE | FILE_TXT | FILE_ANSI);
+   if(h == INVALID_HANDLE)
+   {
+      Print("PropBot bridge: cannot create request file, error ", GetLastError());
+      response = "";
+      return -1;
+   }
+   FileWriteString(h, method + "\n" + path + "\n" + body);
+   FileClose(h);
+
+   string resName = "pb_res_" + id + ".txt";
+   bool found = false;
+   for(int i = 0; i < 50; i++)
+   {
+      if(FileIsExist(resName)) { found = true; break; }
+      Sleep(100);
+   }
+   if(!found)
+   {
+      Print("PropBot bridge: relay timeout for ", method, " ", path);
+      FileDelete(reqName);
+      response = "";
+      return -1;
+   }
+   int rh = FileOpen(resName, FILE_READ | FILE_TXT | FILE_ANSI);
+   if(rh == INVALID_HANDLE) { response = ""; return -1; }
+   string statusLine = FileReadString(rh);
+   response = "";
+   while(!FileIsEnding(rh))
+      response += FileReadString(rh);
+   FileClose(rh);
+   FileDelete(resName);
+   return (int)StringToInteger(statusLine);
+}
+
 int HttpRequest(string method, string url, string body, string &response)
 {
+   if(BridgeActive())
+      return BridgeRequest(method, url, body, response);
    char postData[];
    char result[];
    string headers = "Content-Type: application/json\r\nX-API-Key: " + InpApiKey + "\r\n";

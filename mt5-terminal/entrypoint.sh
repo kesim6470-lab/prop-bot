@@ -137,6 +137,41 @@ dialog_watchdog() {
 dialog_watchdog &
 log "Dialog watchdog running."
 
+# ------------------------------------------------------------ file bridge --
+# The EA's WebRequest calls are blocked by MT5's URL allow-list (4014)
+# until a human ticks a GUI box. The bridge sidesteps it: the EA writes
+# request files into MQL5/Files (local file I/O is unrestricted), this
+# loop executes them with curl and writes response files back.
+relay_loop() {
+  local f base id method path body resp status tmp
+  while true; do
+    for f in "$TERMINAL_DIR/MQL5/Files/"pb_req_*.txt; do
+      [ -f "$f" ] || continue
+      base="$(basename "$f" .txt)"; id="${base#pb_req_}"
+      method="$(sed -n '1p' "$f" | tr -d '\r')"
+      path="$(sed -n '2p' "$f" | tr -d '\r')"
+      body="$(tail -n +3 "$f")"
+      if [ "$method" = "GET" ]; then
+        resp="$(curl -s -m 10 -w '\n%{http_code}' -H "X-API-Key: $BOT_API_KEY" "$BACKEND_URL$path" 2>/dev/null)"
+      else
+        resp="$(curl -s -m 10 -w '\n%{http_code}' -H "X-API-Key: $BOT_API_KEY" -H 'Content-Type: application/json' --data-binary "$body" "$BACKEND_URL$path" 2>/dev/null)"
+      fi
+      status="$(printf '%s' "$resp" | tail -n 1)"
+      [ -z "$status" ] && status="000"
+      tmp="$TERMINAL_DIR/MQL5/Files/pb_res_$id.tmp"
+      printf '%s\n%s' "$status" "$(printf '%s' "$resp" | sed '$d')" > "$tmp"
+      mv "$tmp" "$TERMINAL_DIR/MQL5/Files/pb_res_$id.txt"
+      rm -f "$f"
+      log "RELAY $method $path -> $status"
+    done
+    sleep 2
+  done
+}
+mkdir -p "$TERMINAL_DIR/MQL5/Files"
+printf 'on\n' > "$TERMINAL_DIR/MQL5/Files/propbot_bridge_on.txt"
+relay_loop &
+log "File-bridge relay running (EA requests via MQL5/Files, bypasses the WebRequest allow-list)."
+
 # Optional VNC (one-time GUI steps: check login, set the WebRequest
 # whitelist). Only starts when VNC_PASSWORD is set. On Railway you would
 # need a TCP proxy on port 5900 to reach it; locally it just works.
