@@ -1,10 +1,12 @@
 /**
  * PropBot dashboard — monitoring + remote control for the prop-firm EAs.
  *
- * Polls GET /api/dashboard every 10 seconds. Shows one card per account
- * (balance, equity, daily P/L vs its limit, drawdown vs its max, status),
- * all open positions, recent closed trades, per-account parameter editing
- * and a two-step kill switch.
+ * Polls GET /api/dashboard every 5 seconds. Shows a live connection bar,
+ * one card per account (stat tiles, equity chart, challenge progress bars
+ * for the profit target / daily loss / drawdown limits, status), all open
+ * positions, recent closed trades, per-account parameter editing and a
+ * two-step kill switch. On a transient fetch error the last good data
+ * stays on screen.
  */
 
 import { useCallback, useEffect, useState } from "react";
@@ -22,11 +24,20 @@ import {
   saveTerminalCredentials,
   setupLogin,
 } from "./api";
-import type { Account, DashboardData, Position, Trade } from "./types";
+import type { TerminalStatus } from "./api";
+import type {
+  Account,
+  DashboardData,
+  HistoryPoint,
+  Position,
+  Trade,
+} from "./types";
 
-const POLL_MS = 10_000;
+const POLL_MS = 5_000;
+const LIVE_AFTER_SECONDS = 150; // telemetry fresher than this = LIVE dot
 const DEFAULT_DAILY_LIMIT = 5; // matches the EA defaults when no override is set
 const DEFAULT_DD_LIMIT = 10;
+const DEFAULT_TARGET = 10;
 
 function money(v: number): string {
   return v.toLocaleString("en-US", {
@@ -45,45 +56,185 @@ function timeAgo(ageSeconds: number): string {
   return `${Math.floor(ageSeconds / 3600)} h ago`;
 }
 
-/** Horizontal usage bar: value consumed out of a limit, colour-coded. */
-function LimitBar({
+/** "12s ago" / "3 min ago" for the connection bar. */
+function agoText(ageSeconds: number): string {
+  if (ageSeconds < 60) return `${Math.max(0, Math.floor(ageSeconds))}s ago`;
+  return timeAgo(ageSeconds);
+}
+
+function clampPct(v: number): number {
+  return Math.max(0, Math.min(v, 100));
+}
+
+/**
+ * Challenge-style progress bar.
+ * tone "risk":   fill is the share of a loss limit used — green, turning
+ *                amber at 70% and red at 90%.
+ * tone "target": fill is progress toward the profit target — gold, green
+ *                once complete.
+ */
+function ProgressBar({
   label,
-  valuePct,
-  limitPct,
-  invert,
+  valueText,
+  usedPct,
+  tone,
 }: {
   label: string;
-  valuePct: number;
-  limitPct: number;
-  invert?: boolean;
+  valueText: string;
+  usedPct: number;
+  tone: "risk" | "target";
 }) {
-  const used = Math.min(Math.abs(valuePct) / Math.max(limitPct, 0.01), 1) * 100;
-  const danger = used >= 80;
-  const warn = used >= 50;
-  const barColor = invert
-    ? valuePct >= 0
-      ? "var(--green)"
-      : danger
+  const color =
+    tone === "target"
+      ? usedPct >= 100
+        ? "var(--green)"
+        : "var(--gold)"
+      : usedPct >= 90
         ? "var(--red)"
-        : warn
+        : usedPct >= 70
           ? "var(--gold)"
-          : "var(--green)"
-    : danger
-      ? "var(--red)"
-      : warn
-        ? "var(--gold)"
-        : "var(--blue)";
+          : "var(--green)";
   return (
     <div className="limit-row">
       <div className="limit-head">
         <span>{label}</span>
-        <span className="limit-val">
-          {pct(valuePct)} / {limitPct.toFixed(1)}%
-        </span>
+        <span className="limit-val">{valueText}</span>
       </div>
       <div className="limit-track">
-        <div className="limit-fill" style={{ width: `${used}%`, background: barColor }} />
+        <div
+          className="limit-fill"
+          style={{ width: `${clampPct(usedPct)}%`, background: color }}
+        />
       </div>
+    </div>
+  );
+}
+
+/**
+ * Hand-rolled SVG equity/balance chart — no chart library, so the bundle
+ * stays light. Renders a placeholder until at least two points exist.
+ */
+function EquityChart({ history }: { history: HistoryPoint[] }) {
+  if (history.length < 2) {
+    return (
+      <div className="chart-placeholder">
+        Waiting for data — the chart draws itself once the terminal has
+        reported a few times.
+      </div>
+    );
+  }
+  const W = 640;
+  const H = 190;
+  const PAD_X = 6;
+  const PAD_TOP = 10;
+  const PAD_BOTTOM = 8;
+  let min = Infinity;
+  let max = -Infinity;
+  for (const p of history) {
+    min = Math.min(min, p.balance, p.equity);
+    max = Math.max(max, p.balance, p.equity);
+  }
+  if (max - min < 1e-9) {
+    max += 0.5;
+    min -= 0.5;
+  }
+  const labelMin = min;
+  const labelMax = max;
+  const pad = (max - min) * 0.08;
+  max += pad;
+  min -= pad;
+  const x = (i: number): number =>
+    PAD_X + (i / (history.length - 1)) * (W - PAD_X * 2);
+  const y = (v: number): number =>
+    PAD_TOP + (1 - (v - min) / (max - min)) * (H - PAD_TOP - PAD_BOTTOM);
+  const line = (key: "balance" | "equity"): string =>
+    history.map((p, i) => `${x(i).toFixed(1)},${y(p[key]).toFixed(1)}`).join(" ");
+  const area =
+    `${PAD_X},${(H - PAD_BOTTOM).toFixed(1)} ` +
+    line("equity") +
+    ` ${(W - PAD_X).toFixed(1)},${(H - PAD_BOTTOM).toFixed(1)}`;
+  const last = history[history.length - 1];
+  return (
+    <div className="chart-wrap">
+      <svg
+        className="chart"
+        viewBox={`0 0 ${W} ${H}`}
+        preserveAspectRatio="none"
+        role="img"
+        aria-label="Balance and equity history"
+      >
+        <polygon points={area} className="chart-area" />
+        <polyline
+          points={line("balance")}
+          className="chart-line-balance"
+          vectorEffect="non-scaling-stroke"
+        />
+        <polyline
+          points={line("equity")}
+          className="chart-line-equity"
+          vectorEffect="non-scaling-stroke"
+        />
+      </svg>
+      <div className="chart-legend">
+        <span>
+          <i className="swatch swatch-equity" /> Equity {money(last.equity)}
+        </span>
+        <span>
+          <i className="swatch swatch-balance" /> Balance {money(last.balance)}
+        </span>
+        <span className="chart-range">
+          {money(labelMin)} – {money(labelMax)}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Header connection bar: the stored MT5 connection (from
+ * /api/terminal/status) merged with the live telemetry state.
+ */
+function ConnectionBar({
+  term,
+  accounts,
+}: {
+  term: TerminalStatus | null;
+  accounts: Account[];
+}) {
+  const telemetries = accounts
+    .map((a) => a.telemetry)
+    .filter((t): t is NonNullable<typeof t> => t !== null);
+  const freshest = telemetries.length
+    ? Math.min(...telemetries.map((t) => t.age_seconds))
+    : null;
+  const anyLocked = accounts.some((a) => a.status === "LOCKED");
+  const live = freshest !== null && freshest < LIVE_AFTER_SECONDS && !anyLocked;
+  const state = anyLocked ? "locked" : live ? "live" : "offline";
+  const stateText = anyLocked
+    ? "LOCKED"
+    : live
+      ? "LIVE"
+      : term?.configured
+        ? "WAITING"
+        : "OFFLINE";
+  return (
+    <div className="connbar">
+      <span className={`dot dot-${state}`} />
+      {term?.configured ? (
+        <span className="connbar-main">
+          MT5 <strong>{term.login}</strong> · {term.server}
+        </span>
+      ) : (
+        <span className="connbar-main">MT5 terminal not connected</span>
+      )}
+      <span className={`connbar-state connbar-state-${state}`}>{stateText}</span>
+      <span className="connbar-age">
+        {freshest !== null
+          ? `Last update ${agoText(freshest)}`
+          : term?.configured
+            ? "No report received yet"
+            : ""}
+      </span>
     </div>
   );
 }
@@ -92,6 +243,9 @@ function SettingsForm({ account }: { account: Account }) {
   const [risk, setRisk] = useState<string>(account.risk_pct?.toString() ?? "");
   const [daily, setDaily] = useState<string>(account.daily_loss_pct?.toString() ?? "");
   const [maxDd, setMaxDd] = useState<string>(account.max_dd_pct?.toString() ?? "");
+  const [target, setTarget] = useState<string>(
+    account.profit_target_pct?.toString() ?? "",
+  );
   const [enabled, setEnabled] = useState<boolean>(account.enabled);
   const [state, setState] = useState<"idle" | "saving" | "saved" | "error">("idle");
 
@@ -113,6 +267,7 @@ function SettingsForm({ account }: { account: Account }) {
         risk_pct: parse(risk),
         daily_loss_pct: parse(daily),
         max_dd_pct: parse(maxDd),
+        profit_target_pct: parse(target),
       });
       setState("saved");
       window.setTimeout(() => setState("idle"), 2500);
@@ -155,6 +310,17 @@ function SettingsForm({ account }: { account: Account }) {
             value={maxDd}
             placeholder="EA default"
             onChange={(e) => setMaxDd(e.target.value)}
+          />
+        </label>
+        <label>
+          Profit target %
+          <input
+            type="number"
+            step="0.5"
+            min="0"
+            value={target}
+            placeholder={String(DEFAULT_TARGET)}
+            onChange={(e) => setTarget(e.target.value)}
           />
         </label>
         <label className="checkbox-label">
@@ -321,7 +487,13 @@ function Mt5ConnectForm({ onSaved }: { onSaved: () => void }) {
   );
 }
 
-function AccountCard({ account }: { account: Account }) {
+function AccountCard({
+  account,
+  waiting,
+}: {
+  account: Account;
+  waiting: boolean;
+}) {
   const [confirmKill, setConfirmKill] = useState(false);
   const [killBusy, setKillBusy] = useState(false);
   const t = account.telemetry;
@@ -354,6 +526,7 @@ function AccountCard({ account }: { account: Account }) {
         risk_pct: account.risk_pct,
         daily_loss_pct: account.daily_loss_pct,
         max_dd_pct: account.max_dd_pct,
+        profit_target_pct: account.profit_target_pct,
       });
     } finally {
       setKillBusy(false);
@@ -393,18 +566,55 @@ function AccountCard({ account }: { account: Account }) {
                 {money(t.floating)}
               </strong>
             </div>
+            <div>
+              <span>Daily P/L</span>
+              <strong className={t.daily_pnl_pct >= 0 ? "pos" : "neg"}>
+                {pct(t.daily_pnl_pct)}
+              </strong>
+            </div>
+            <div>
+              <span>Drawdown</span>
+              <strong className={t.dd_pct >= 5 ? "neg" : ""}>
+                {t.dd_pct.toFixed(2)}%
+              </strong>
+            </div>
           </div>
-          <LimitBar
-            label="Daily P/L"
-            valuePct={t.daily_pnl_pct}
-            limitPct={account.daily_loss_pct ?? DEFAULT_DAILY_LIMIT}
-            invert
-          />
-          <LimitBar
-            label="Drawdown"
-            valuePct={-t.dd_pct}
-            limitPct={account.max_dd_pct ?? DEFAULT_DD_LIMIT}
-          />
+          <EquityChart history={account.history} />
+          {(() => {
+            const target = account.profit_target_pct ?? DEFAULT_TARGET;
+            const startBalance =
+              account.history.length > 0 ? account.history[0].balance : t.balance;
+            const growthPct =
+              startBalance > 0 ? ((t.equity - startBalance) / startBalance) * 100 : 0;
+            const dailyLimit = account.daily_loss_pct ?? DEFAULT_DAILY_LIMIT;
+            const dailyUsed =
+              (Math.abs(Math.min(t.daily_pnl_pct, 0)) / Math.max(dailyLimit, 0.01)) *
+              100;
+            const ddLimit = account.max_dd_pct ?? DEFAULT_DD_LIMIT;
+            const ddUsed = (t.dd_pct / Math.max(ddLimit, 0.01)) * 100;
+            return (
+              <div className="progress-block">
+                <ProgressBar
+                  label="Profit target"
+                  valueText={`${pct(growthPct)} / ${target.toFixed(1)}%`}
+                  usedPct={(growthPct / Math.max(target, 0.01)) * 100}
+                  tone="target"
+                />
+                <ProgressBar
+                  label="Daily loss used"
+                  valueText={`${Math.abs(Math.min(t.daily_pnl_pct, 0)).toFixed(2)}% / ${dailyLimit.toFixed(1)}%`}
+                  usedPct={dailyUsed}
+                  tone="risk"
+                />
+                <ProgressBar
+                  label="Drawdown used"
+                  valueText={`${t.dd_pct.toFixed(2)}% / ${ddLimit.toFixed(1)}%`}
+                  usedPct={ddUsed}
+                  tone="risk"
+                />
+              </div>
+            );
+          })()}
           <div className="card-meta">
             {t.locked ? (
               <span className="neg">Locked: {t.lock_reason || "risk limit"}</span>
@@ -414,6 +624,17 @@ function AccountCard({ account }: { account: Account }) {
             <span>Updated {timeAgo(t.age_seconds)}</span>
           </div>
         </>
+      ) : waiting ? (
+        <div className="waiting-panel">
+          <p>
+            ✅ Connected — waiting for the terminal's first report…
+          </p>
+          <p className="muted">
+            The terminal logs in with your saved MT5 connection
+            automatically. Balance, equity and the chart appear here as soon
+            as the first report lands — usually within a minute or two.
+          </p>
+        </div>
       ) : (
         <p className="muted">No telemetry yet — the EA has not reported in.</p>
       )}
@@ -630,10 +851,18 @@ function LoginPage({ onDone }: { onDone: () => void }) {
 export default function App() {
   const [authed, setAuthed] = useState<boolean>(() => getSessionToken() !== "");
   const [data, setData] = useState<DashboardData | null>(null);
+  const [term, setTerm] = useState<TerminalStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
 
   const load = useCallback(async (): Promise<void> => {
+    // Terminal status is best-effort: a failure there must not blank the
+    // dashboard, and a failed dashboard fetch keeps the last good data.
+    try {
+      setTerm(await fetchTerminalStatus());
+    } catch {
+      /* keep the previous connection state */
+    }
     try {
       const d = await fetchDashboard();
       setData(d);
@@ -665,6 +894,7 @@ export default function App() {
   const onLogout = (): void => {
     clearSession();
     setData(null);
+    setTerm(null);
     setAuthed(false);
   };
 
@@ -678,7 +908,7 @@ export default function App() {
           {error ? (
             <span className="neg">⚠ {error}</span>
           ) : updatedAt ? (
-            <span>Updated {updatedAt.toLocaleTimeString()} · refreshes every 10s</span>
+            <span>Updated {updatedAt.toLocaleTimeString()} · refreshes every 5s</span>
           ) : (
             <span>Loading…</span>
           )}
@@ -696,12 +926,13 @@ export default function App() {
       {data === null && error && (
         <p className="muted center">
           Could not load the dashboard. The backend may be waking up — it
-          retries automatically every 10 seconds.
+          retries automatically every 5 seconds.
         </p>
       )}
 
       {data && (
         <>
+          <ConnectionBar term={term} accounts={data.accounts} />
           <Mt5ConnectForm onSaved={() => void load()} />
           {data.accounts.length === 0 ? (
             <p className="muted center">
@@ -711,7 +942,15 @@ export default function App() {
           ) : (
             <div className="grid">
               {data.accounts.map((a) => (
-                <AccountCard key={a.login} account={a} />
+                <AccountCard
+                  key={a.login}
+                  account={a}
+                  waiting={Boolean(
+                    term?.configured &&
+                      term.login === a.login &&
+                      a.telemetry === null,
+                  )}
+                />
               ))}
             </div>
           )}

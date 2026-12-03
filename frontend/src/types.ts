@@ -36,6 +36,13 @@ export interface Telemetry {
 
 export type AccountStatus = "LIVE" | "LOCKED" | "OFFLINE";
 
+/** One point of the balance/equity history series (oldest first). */
+export interface HistoryPoint {
+  ts: string | null;
+  balance: number;
+  equity: number;
+}
+
 export interface Account {
   login: number;
   server: string;
@@ -46,9 +53,11 @@ export interface Account {
   risk_pct: number | null;
   daily_loss_pct: number | null;
   max_dd_pct: number | null;
+  profit_target_pct: number | null;
   status: AccountStatus;
   telemetry: Telemetry | null;
   positions: Position[];
+  history: HistoryPoint[];
 }
 
 export interface Trade {
@@ -80,4 +89,5 @@ export interface AccountSettings {
   risk_pct: number | null;
   daily_loss_pct: number | null;
   max_dd_pct: number | null;
+  profit_target_pct: number | null;
 }
