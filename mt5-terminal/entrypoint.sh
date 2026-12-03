@@ -78,6 +78,12 @@ else
   cat /var/log/xvfb.log || true
 fi
 
+# A real window manager: without one, xdotool's windowactivate does not
+# reliably deliver focus/keypresses to Wine dialogs (round 7: the same
+# terminal dialog survived 18 minutes of Return presses).
+openbox >/var/log/openbox.log 2>&1 &
+log "Window manager (openbox) started."
+
 # ------------------------------------------------- dialog watchdog --------
 # MT5's protection pops a modal message box under Wine ("A debugger has
 # been found running in your system...") that waits forever for a click
@@ -86,6 +92,8 @@ fi
 # dialog windows (anything <=900x500 that is not the desktop) by
 # focusing them and pressing Return, and logs what it dismissed.
 dialog_watchdog() {
+  declare -A seen_count
+  local last_shot=0 wid geo w h name cnt now
   while true; do
     for wid in $(xdotool search --onlyvisible . 2>/dev/null); do
       geo="$(xdotool getwindowgeometry --shell "$wid" 2>/dev/null)" || continue
@@ -95,8 +103,26 @@ dialog_watchdog() {
       if [ "$w" -le 900 ] && [ "$h" -le 500 ]; then
         name="$(xdotool getwindowname "$wid" 2>/dev/null)"
         case "$name" in *Desktop*|*desktop*) continue ;; esac
-        xdotool windowactivate --sync "$wid" key Return 2>/dev/null || true
-        log "Watchdog dismissed a dialog window ('$name', ${w}x${h}) with Return."
+        cnt=$(( ${seen_count[$wid]:-0} + 1 )); seen_count[$wid]=$cnt
+        xdotool windowactivate --sync "$wid" 2>/dev/null || true
+        xdotool mousemove --window "$wid" $((w/2)) $((h*3/4)) click 1 2>/dev/null || true
+        xdotool key --window "$wid" Return 2>/dev/null || true
+        if [ "$cnt" -le 3 ] || [ $((cnt % 30)) -eq 0 ]; then
+          log "Watchdog working on dialog '$name' (${w}x${h}), attempt $cnt (click + Return)."
+        fi
+        if [ "$cnt" -gt 30 ]; then
+          now="$(date +%s)"
+          if [ $((now - last_shot)) -ge 300 ] && command -v import >/dev/null 2>&1; then
+            last_shot=$now
+            import -window root png:/tmp/dialog-shot.png >/dev/null 2>&1 || true
+            if [ -f /tmp/dialog-shot.png ]; then
+              log "Dialog '$name' persists after $cnt attempts - screenshot:"
+              echo "SHOT_B64_BEGIN"
+              base64 -w 76 /tmp/dialog-shot.png | sed 's/^/SHOT:/'
+              echo "SHOT_B64_END"
+            fi
+          fi
+        fi
       fi
     done
     sleep 2
@@ -145,7 +171,7 @@ ensure_prefix() {
 }
 
 install_mt5() {
-  log "Installing MT5 into the /data prefix (one-time)..."
+  log "Installing MT5 into the container prefix (one-time)..."
   ensure_prefix || return 1
   wine64 reg add "HKCU\\Software\\Wine" /v Version /t REG_SZ /d win10 /f || true
   wine64 reg delete "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug" /f || true
@@ -368,8 +394,13 @@ while true; do
     stop_terminal
     start_terminal
   fi
-  # Show the EA's own journal lines (init result, WebRequest errors)
-  # in the deploy log - this is the only window into the terminal.
+  # Show the terminal's own journal (login result) and the EA's journal
+  # (init result, WebRequest errors) in the deploy log - together they
+  # are the only window into the terminal.
+  TERM_LOG="$(ls -t "$TERMINAL_DIR/Logs/"*.log 2>/dev/null | head -1)"
+  if [ -n "$TERM_LOG" ] && command -v iconv >/dev/null 2>&1; then
+    iconv -f UTF-16LE -t UTF-8 "$TERM_LOG" 2>/dev/null | tail -n 4 | sed 's/^/TERM-LOG: /' || true
+  fi
   LATEST_LOG="$(ls -t "$TERMINAL_DIR/MQL5/Logs/"*.log 2>/dev/null | head -1)"
   if [ -n "$LATEST_LOG" ] && command -v iconv >/dev/null 2>&1; then
     iconv -f UTF-16LE -t UTF-8 "$LATEST_LOG" 2>/dev/null | tail -n 6 | sed 's/^/EA-LOG: /' || true
