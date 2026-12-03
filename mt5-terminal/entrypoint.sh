@@ -418,6 +418,8 @@ SECOND_START_AT=0
 SECOND_START_SHOT=0
 GUI_LOGIN_AT=0
 GUI_LOGIN_DONE=0
+WIZARD_AT=0
+WIZARD_DONE=0
 run_bisect() {
   local blogin="$1" style title hits cmdline
   for style in B A C; do
@@ -435,6 +437,7 @@ run_bisect() {
       NEED_SECOND_START=1
       SECOND_START_AT=$(( $(date +%s) + 150 ))
       GUI_LOGIN_AT=$(( $(date +%s) + 480 ))
+      WIZARD_AT=$(( $(date +%s) + 900 ))
       return 0
     fi
     log "BISECT $style: not consumed."
@@ -564,6 +567,77 @@ while true; do
       iconv -f UTF-16LE -t UTF-8 "$TERMINAL_DIR/Config/terminal.ini" 2>/dev/null | awk '/^\[Common\]/{f=1} /^\[/{if($0!~/Common/)f=0} f' | grep -vai 'assword' | sed 's/^/INI: /' | head -20
     fi
     log "RECON2: done."
+  fi
+  # Round 24 one-shot WIZARD: drive MT5's own File menu to the login
+  # dialog and run the server search in its Server field - the step
+  # every desktop user does to add a broker. Screenshot-verified at
+  # each stage; watchdog paused; terminal restarted afterwards so the
+  # config login retries against the enriched server directory.
+  if [ "$WIZARD_AT" != "0" ] && [ "$WIZARD_DONE" = "0" ] && [ "$(date +%s)" -ge "$WIZARD_AT" ]; then
+    WIZARD_DONE=1
+    log "WIZARD: starting screenshot-guided server search (watchdog paused)."
+    touch /tmp/wd_pause
+    sleep 2
+    MWID="$(xdotool search --onlyvisible --name "$LOGIN" 2>/dev/null | head -1)"
+    if [ -z "$MWID" ]; then
+      log "WIZARD: main window not found - aborting."
+    else
+      xdotool windowactivate --sync "$MWID" 2>/dev/null || true
+      sleep 1
+      xdotool key alt+f 2>/dev/null || true
+      sleep 2
+      import -window root png:/tmp/wiz1.png >/dev/null 2>&1 || true
+      log "WIZARD: File menu opened - screenshot:"
+      echo "SHOT_B64_BEGIN"; base64 -w 76 /tmp/wiz1.png 2>/dev/null | awk '{printf "SHOT%04d:%s\n", NR, $0}'; echo "SHOT_B64_END"
+      xdotool key Down Down Down Return 2>/dev/null || true
+      sleep 3
+      TITLES="$(for w in $(xdotool search --onlyvisible . 2>/dev/null); do xdotool getwindowname "$w" 2>/dev/null; done | sort -u | tr '\n' ';')"
+      log "WIZARD: after menu pick, windows: [$TITLES]"
+      DID="$(xdotool search --onlyvisible --name 'Login to Trade Account' 2>/dev/null | head -1)"
+      WID2="$(xdotool search --onlyvisible --name 'Open an Account' 2>/dev/null | head -1)"
+      if [ -n "$DID" ]; then
+        log "WIZARD: login dialog open - running the server search in its Server field."
+        eval "$(xdotool getwindowgeometry --shell "$DID" 2>/dev/null)"
+        xdotool windowactivate --sync "$DID" 2>/dev/null || true
+        xdotool mousemove $((X + WIDTH/2)) $((Y + 118)) click 1 2>/dev/null || true
+        xdotool key ctrl+a 2>/dev/null || true
+        xdotool type --delay 60 -- "$SERVER" 2>/dev/null || true
+        log "WIZARD: typed server name - waiting 25s for the directory search."
+        sleep 25
+        import -window root png:/tmp/wiz2.png >/dev/null 2>&1 || true
+        log "WIZARD: after search - screenshot:"
+        echo "SHOT_B64_BEGIN"; base64 -w 76 /tmp/wiz2.png 2>/dev/null | awk '{printf "SHOT%04d:%s\n", NR, $0}'; echo "SHOT_B64_END"
+        xdotool key Down Return 2>/dev/null || true
+        sleep 1
+        eval "$(xdotool getwindowgeometry --shell "$DID" 2>/dev/null)"
+        xdotool mousemove $((X + WIDTH/2)) $((Y + 88)) click 1 2>/dev/null || true
+        xdotool key ctrl+a 2>/dev/null || true
+        xdotool type --delay 40 -- "$PASSWORD" 2>/dev/null || true
+        xdotool key Return 2>/dev/null || true
+        log "WIZARD: login submitted - waiting 20s, then screenshotting."
+        sleep 20
+        import -window root png:/tmp/wiz3.png >/dev/null 2>&1 || true
+        log "WIZARD: after submit - screenshot:"
+        echo "SHOT_B64_BEGIN"; base64 -w 76 /tmp/wiz3.png 2>/dev/null | awk '{printf "SHOT%04d:%s\n", NR, $0}'; echo "SHOT_B64_END"
+      elif [ -n "$WID2" ]; then
+        log "WIZARD: the Open-an-Account wizard opened instead - typing the company search."
+        xdotool windowactivate --sync "$WID2" 2>/dev/null || true
+        xdotool type --delay 60 -- "Exness" 2>/dev/null || true
+        sleep 20
+        import -window root png:/tmp/wiz2.png >/dev/null 2>&1 || true
+        log "WIZARD: wizard search results - screenshot:"
+        echo "SHOT_B64_BEGIN"; base64 -w 76 /tmp/wiz2.png 2>/dev/null | awk '{printf "SHOT%04d:%s\n", NR, $0}'; echo "SHOT_B64_END"
+        log "WIZARD: leaving the wizard as-is; the restart below retries the config login."
+      else
+        log "WIZARD: neither dialog nor wizard appeared - aborting the GUI path."
+      fi
+      stop_terminal
+      sleep 3
+      start_terminal
+      log "WIZARD: terminal restarted for a fresh config-login attempt."
+    fi
+    rm -f /tmp/wd_pause
+    log "WIZARD: done (watchdog resumed)."
   fi
   # One-shot capture of the MT5 window a minute after the second start.
   if [ "$SECOND_START_SHOT" != "0" ] && [ "$(date +%s)" -ge "$SECOND_START_SHOT" ]; then
