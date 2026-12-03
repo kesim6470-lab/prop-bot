@@ -170,6 +170,23 @@ class DashboardUser(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
 
+class TerminalCredential(Base):
+    """The owner's REAL MT5 connection, entered on the dashboard's
+    in-page MT5 login form (login ID + password + broker server — the
+    same three things the MT5 app asks for). The password is stored
+    Fernet-encrypted and is only ever handed to the MT5 terminal service
+    (EA-key authenticated) so the terminal can log in like the app.
+    It is never returned to the dashboard."""
+
+    __tablename__ = "terminal_credential"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    login = Column(String, nullable=False)
+    server = Column(String, default="")
+    password_enc = Column(Text, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 Base.metadata.create_all(bind=engine)
 
 
@@ -236,6 +253,13 @@ class AuthIn(BaseModel):
     user_id: str
     password: str
     broker: str = ""  # optional label, e.g. the broker / firm name
+
+
+class TerminalCredIn(BaseModel):
+    login: int
+    password: str
+    server: str
+    firm: str = ""
 
 
 # --------------------------------------------------------------------------
@@ -416,6 +440,99 @@ def auth_login(payload: AuthIn, db: Session = Depends(get_db)) -> dict[str, Any]
         "token": DASHBOARD_TOKEN,
         "user_id": user.user_id,
         "broker": user.broker,
+    }
+
+
+# ------------------- MT5 connection (in-page login) -----------------------
+#
+# The owner enters the real MT5 credentials on the dashboard page, exactly
+# like the MT5 app (login ID + password + broker server). They are stored
+# encrypted here; the terminal service polls /api/terminal/config with the
+# EA key and logs the real terminal in with them.
+
+def _fernet():
+    """Fernet cipher for the stored MT5 password. Key: CREDENTIAL_KEY env
+    when set, otherwise derived from the EA key (both live only on the
+    backend service, so derivation never exposes anything new)."""
+    import base64
+    import hashlib as _hl
+
+    from cryptography.fernet import Fernet
+
+    raw = os.environ.get("CREDENTIAL_KEY", "").strip()
+    if raw:
+        return Fernet(raw.encode())
+    derived = _hl.sha256(f"{BOT_API_KEY}|propbot-terminal".encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(derived))
+
+
+@app.post("/api/terminal/credentials", dependencies=[Depends(require_dashboard)])
+def save_terminal_credentials(
+    payload: TerminalCredIn, db: Session = Depends(get_db)
+) -> dict[str, Any]:
+    """Save (or replace) the MT5 connection from the dashboard page."""
+    if not payload.password or not payload.server.strip():
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "password and server are required"
+        )
+    enc = _fernet().encrypt(payload.password.encode()).decode()
+    row = db.query(TerminalCredential).first()
+    if row is None:
+        row = TerminalCredential(login=str(payload.login))
+        db.add(row)
+    row.login = str(payload.login)
+    row.server = payload.server.strip()
+    row.password_enc = enc
+    # Register the account too, so its card is ready on the dashboard.
+    account = get_or_create_account(db, str(payload.login), payload.server.strip())
+    if payload.firm:
+        account.firm = payload.firm
+    db.commit()
+    return {"ok": True, "login": payload.login, "server": row.server}
+
+
+@app.get("/api/terminal/status", dependencies=[Depends(require_dashboard)])
+def terminal_status(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """What the dashboard shows — never includes the password."""
+    row = db.query(TerminalCredential).first()
+    if row is None:
+        return {"configured": False}
+    return {
+        "configured": True,
+        "login": int(row.login),
+        "server": row.server,
+        "updated_at": as_utc(row.updated_at).isoformat() if row.updated_at else None,
+    }
+
+
+@app.delete("/api/terminal/credentials", dependencies=[Depends(require_dashboard)])
+def delete_terminal_credentials(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Disconnect: remove the stored MT5 connection. The terminal service
+    sees 'not configured' on its next poll and stops the terminal."""
+    db.query(TerminalCredential).delete()
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/terminal/config", dependencies=[Depends(require_ea)])
+def terminal_config(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """The terminal service's connection feed (EA-key only). This is the
+    one place the decrypted password leaves the backend — to the owner's
+    own terminal, over HTTPS, authenticated by the EA key."""
+    row = db.query(TerminalCredential).first()
+    if row is None:
+        return {"configured": False}
+    try:
+        password = _fernet().decrypt(row.password_enc.encode()).decode()
+    except Exception:
+        raise HTTPException(
+            status.HTTP_500_INTERNAL_SERVER_ERROR, "credential decrypt failed"
+        )
+    return {
+        "configured": True,
+        "login": int(row.login),
+        "password": password,
+        "server": row.server,
     }
 
 
