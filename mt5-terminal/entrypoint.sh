@@ -4,6 +4,13 @@
 #   1. Persists the Wine prefix (incl. the whole MT5 install) on /data.
 #   2. Starts a virtual display (Xvfb :99) + optional VNC for one-time
 #      manual steps (first login check, WebRequest whitelist).
+#   2b. FIRST BOOT ONLY: installs MT5 into the /data prefix — the image
+#      ships Wine only. Recipe from the projects that actually work
+#      (gmag11 et al.): wineboot, Windows-version=win10 registry, Wine
+#      Mono MSI, then `wine mt5setup.exe /auto`; success is judged by
+#      terminal64.exe existing, never by the installer's exit code.
+#      A first terminal launch then unpacks the MQL5 stdlib so the EA
+#      can be compiled.
 #   3. Generates the EA preset (MQL5/Presets/PropBot.set) from
 #      BACKEND_URL / BOT_API_KEY.
 #   4. Supervises the terminal: polls the backend's /api/terminal/config
@@ -23,7 +30,6 @@ set -u
 log() { echo "[entrypoint $(date -u +%H:%M:%S)] $*"; }
 
 # ---------------------------------------------------------------- config --
-IMAGE_PREFIX=/opt/mt5/wineprefix
 export WINEPREFIX="${WINEPREFIX:-/data/wineprefix}"
 export WINEARCH=win64
 export WINEDEBUG=-all
@@ -42,21 +48,23 @@ WIN_TERMINAL_DIR='C:\Program Files\MetaTrader 5'
 [ -n "$BOT_API_KEY" ] || log "WARNING: BOT_API_KEY is empty - the EA will be rejected by the backend (401) until it is set."
 
 # ------------------------------------------------------- persistent volume --
-mkdir -p /data
-if [ ! -d "$WINEPREFIX" ]; then
-  log "First boot: copying Wine prefix + MT5 install to /data (one-time)..."
-  cp -a "$IMAGE_PREFIX" "$WINEPREFIX"
-  log "Copy done."
-fi
-if [ ! -f "$TERMINAL_EXE" ]; then
-  log "ERROR: terminal64.exe not found at $TERMINAL_EXE - the image build did not install MT5."
-  exit 1
-fi
+mkdir -p /data "$WINEPREFIX"
 
 # -------------------------------------------------------------- display -----
-Xvfb :99 -screen 0 1280x800x24 >/var/log/xvfb.log 2>&1 &
-for i in $(seq 1 30); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 1; done
-log "Xvfb up on :99"
+# Clear any stale X lock/socket first: build steps may have committed them
+# into the image layer, and a stale lock whose PID is alive again makes
+# Xvfb refuse the display ("Server is already active"). Gate readiness on
+# a real X query (xdpyinfo), not on the socket file, which can be stale.
+rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+Xvfb :99 -screen 0 1280x800x24 -ac -nolisten tcp >/var/log/xvfb.log 2>&1 &
+for i in $(seq 1 30); do xdpyinfo -display :99 >/dev/null 2>&1 && break; sleep 1; done
+if xdpyinfo -display :99 >/dev/null 2>&1; then
+  log "Xvfb up on :99"
+else
+  log "WARNING: Xvfb did not come up - see /var/log/xvfb.log"
+  cat /var/log/xvfb.log || true
+fi
 
 # Optional VNC (one-time GUI steps: check login, set the WebRequest
 # whitelist). Only starts when VNC_PASSWORD is set. On Railway you would
@@ -67,6 +75,57 @@ if [ -n "${VNC_PASSWORD:-}" ]; then
   x11vnc -display :99 -rfbauth /data/.vnc/passwd -forever -shared -bg \
     -o /var/log/x11vnc.log || log "WARNING: x11vnc failed to start (see /var/log/x11vnc.log)"
   log "x11vnc listening on 5900"
+fi
+
+# ------------------------------------------------- first-boot MT5 install --
+# Runs only while terminal64.exe is missing from the volume prefix.
+install_mt5() {
+  log "Installing MT5 into the /data prefix (one-time)..."
+  timeout 300 wineboot --init || true
+  sleep 3; wineserver -k || true; sleep 2
+  wine reg add "HKCU\\Software\\Wine" /v Version /t REG_SZ /d win10 /f || true
+  wine reg add "HKCU\\Software\\Wine\\Drivers" /v Graphics /d x11 /f || true
+  wineserver -k || true; sleep 2
+  if [ ! -d "$WINEPREFIX/drive_c/windows/mono" ]; then
+    log "Installing Wine Mono 10.4.1 (paired with Wine 11)..."
+    if wget -q -O /tmp/wine-mono.msi https://dl.winehq.org/wine/wine-mono/10.4.1/wine-mono-10.4.1-x86.msi; then
+      WINEDLLOVERRIDES=mscoree=d timeout 600 wine msiexec /i /tmp/wine-mono.msi /qn || true
+    else
+      log "WARNING: Wine Mono download failed - continuing without it."
+    fi
+    wineserver -k || true; sleep 2
+  fi
+  log "Downloading mt5setup.exe..."
+  wget -q -O /tmp/mt5setup.exe https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe || return 1
+  ls -la /tmp/mt5setup.exe
+  log "Running the MT5 installer unattended (/auto)..."
+  ( WINEDEBUG=err wine /tmp/mt5setup.exe /auto >/tmp/mt5-install.log 2>&1 & )
+  for i in $(seq 1 180); do [ -f "$TERMINAL_EXE" ] && break; sleep 5; done
+  sleep 10
+  wineserver -k || true
+  echo "---- mt5setup output ----"; cat /tmp/mt5-install.log || true
+  [ -f "$TERMINAL_EXE" ]
+}
+
+if [ ! -f "$TERMINAL_EXE" ]; then
+  attempt=1
+  until install_mt5; do
+    log "MT5 install attempt $attempt did not produce terminal64.exe."
+    attempt=$((attempt + 1))
+    if [ "$attempt" -gt 5 ]; then sleep 600; else sleep 60; fi
+  done
+  log "MT5 installed: $TERMINAL_EXE"
+fi
+
+# EA source into the terminal + first launch unpacks the MQL5 stdlib
+# (the installer alone does not unpack it; MetaEditor needs it).
+mkdir -p "$TERMINAL_DIR/MQL5/Experts"
+cp /opt/mt5/PropBot.mq5 "$TERMINAL_DIR/MQL5/Experts/PropBot.mq5"
+if [ ! -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ]; then
+  log "First terminal launch to unpack MQL5 libraries..."
+  wine "$TERMINAL_EXE" /portable >/tmp/mt5-first-launch.log 2>&1 &
+  for i in $(seq 1 60); do [ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && break; sleep 5; done
+  wineserver -k || true; sleep 3
 fi
 
 # ------------------------------------------------- EA preset (.set file) ----
