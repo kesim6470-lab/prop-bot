@@ -104,6 +104,11 @@ dialog_watchdog() {
       if [ "$w" -le 900 ] && [ "$h" -le 500 ]; then
         name="$(xdotool getwindowname "$wid" 2>/dev/null)"
         case "$name" in *Desktop*|*desktop*) continue ;; esac
+        if [ -z "$name" ]; then
+          cnt=$(( ${seen_count[$wid]:-0} + 1 )); seen_count[$wid]=$cnt
+          [ "$cnt" = "1" ] && log "Watchdog: unnamed window (${w}x${h}) seen - NOT clicking it (could be the login prompt)."
+          continue
+        fi
         cnt=$(( ${seen_count[$wid]:-0} + 1 )); seen_count[$wid]=$cnt
         xdotool windowactivate --sync "$wid" 2>/dev/null || true
         xdotool mousemove --window "$wid" $((w/2)) $((h*3/4)) click 1 2>/dev/null || true
@@ -333,6 +338,9 @@ start_terminal() {
 # login/server being used or the window title gains the login number.
 # The winner is adopted for the rest of this deployment.
 BISECT_DONE=0
+NEED_SECOND_START=0
+SECOND_START_AT=0
+SECOND_START_SHOT=0
 run_bisect() {
   local blogin="$1" style title hits cmdline
   for style in A B C; do
@@ -347,6 +355,8 @@ run_bisect() {
     log "BISECT $style: title=[$title] journal_hits=[$hits] servers.dat=$([ -f "$TERMINAL_DIR/Config/servers.dat" ] && stat -c %s "$TERMINAL_DIR/Config/servers.dat" || echo MISSING)"
     if [ -n "$hits" ] || printf '%s' "$title" | grep -q "$blogin"; then
       log "BISECT $style: CONSUMED - adopting style $style."
+      NEED_SECOND_START=1
+      SECOND_START_AT=$(( $(date +%s) + 150 ))
       return 0
     fi
     log "BISECT $style: not consumed."
@@ -405,7 +415,11 @@ while true; do
     TPROCS="$(pgrep -af terminal64.exe 2>/dev/null | wc -l)"
     WINS="$(for wid in $(xdotool search --onlyvisible . 2>/dev/null); do xdotool getwindowname "$wid" 2>/dev/null; done | sort -u | tr '\n' ';')"
     LOGINVENT="$(ls -la "$TERMINAL_DIR/logs/" "$TERMINAL_DIR/Logs/" "$TERMINAL_DIR/MQL5/logs/" "$TERMINAL_DIR/MQL5/Logs/" 2>/dev/null | grep -v '^total\|^d' | awk '{print $5, $9}' | tr '\n' ';')"
-    log "STATE: terminal_procs=$TPROCS windows=[$WINS] journals=[$LOGINVENT] ex5=$([ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && echo yes || echo NO) stdlib=$([ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && echo yes || echo NO)"
+    NETL="$(iconv -f UTF-16LE -t UTF-8 "$TERMINAL_DIR/logs/"*.log "$TERMINAL_DIR/Logs/"*.log 2>/dev/null | grep -aiE 'authoriz|connect|login|invalid|failed' | tail -n 2 | tr '\n' ';')"
+    JFILE="$(ls -t "$TERMINAL_DIR/logs/"*.log "$TERMINAL_DIR/Logs/"*.log 2>/dev/null | head -1)"
+    JAGE="?"
+    [ -n "$JFILE" ] && JAGE=$(( $(date +%s) - $(stat -c %Y "$JFILE" 2>/dev/null || echo "$(date +%s)") ))
+    log "STATE: terminal_procs=$TPROCS windows=[$WINS] journals=[$LOGINVENT] journal_age_s=$JAGE net=[$NETL] ex5=$([ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && echo yes || echo NO) stdlib=$([ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && echo yes || echo NO)"
     find "$TERMINAL_DIR" -name '*.log' -mmin -60 2>/dev/null | head -3 | while IFS= read -r al; do
       log "ANY-LOG $al:"
       iconv -f UTF-16LE -t UTF-8 "$al" 2>/dev/null | tail -n 3 | sed 's/^/  /' || true
@@ -436,6 +450,31 @@ while true; do
   fi
   # If the terminal started before the .ex5 existed, restart it once so
   # the EA attaches.
+  if [ "$NEED_SECOND_START" = "1" ] && [ "$(date +%s)" -ge "$SECOND_START_AT" ] && [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -n "$TERM_PID" ]; then
+    NEED_SECOND_START=0
+    SECOND_START_SHOT=$(( $(date +%s) + 60 ))
+    log "Post-login restart: first login done and symbols cached - restarting so [StartUp] opens XAUUSD and attaches the EA."
+    stop_terminal
+    sleep 2
+    start_terminal
+  fi
+  # One-shot capture of the MT5 window a minute after the second start.
+  if [ "$SECOND_START_SHOT" != "0" ] && [ "$(date +%s)" -ge "$SECOND_START_SHOT" ]; then
+    SECOND_START_SHOT=0
+    MWID="$(xdotool search --name 'MetaTrader 5' 2>/dev/null | head -1)"
+    if [ -n "$MWID" ] && command -v xwd >/dev/null 2>&1; then
+      xwd -silent -id "$MWID" -out /tmp/mt5win.xwd 2>/dev/null || true
+      if [ -s /tmp/mt5win.xwd ] && command -v convert >/dev/null 2>&1; then
+        convert xwd:/tmp/mt5win.xwd png:/tmp/mt5win.png 2>/dev/null || true
+        if [ -s /tmp/mt5win.png ]; then
+          log "MT5 window capture after second start:"
+          echo "SHOT_B64_BEGIN"
+          base64 -w 76 /tmp/mt5win.png | sed 's/^/SHOT:/'
+          echo "SHOT_B64_END"
+        fi
+      fi
+    fi
+  fi
   if [ "$EX5_MISSING_AT_START" = "1" ] && [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -n "$TERM_PID" ]; then
     log "PropBot.ex5 now exists - restarting the terminal so the EA attaches."
     stop_terminal
