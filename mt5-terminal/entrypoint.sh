@@ -121,12 +121,43 @@ install_mt5() {
   log "Downloading mt5setup.exe..."
   wget -q -O /tmp/mt5setup.exe https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe || return 1
   ls -la /tmp/mt5setup.exe
+  # Give Wine a real desktop session first (explorer + window manager),
+  # like the working MT5 images have - a bare Xvfb leaves GUI dialogs
+  # with nowhere to go.
+  log "Starting Wine desktop session..."
+  ( wine explorer /desktop=PropBot,1280x800 >/dev/null 2>&1 & )
+  sleep 5
   log "Running the MT5 installer unattended (/auto)..."
-  ( WINEDEBUG=err wine /tmp/mt5setup.exe /auto >/tmp/mt5-install.log 2>&1 & )
-  local waited=0
+  ( WINEDEBUG=err,+msgbox wine /tmp/mt5setup.exe /auto >/tmp/mt5-install.log 2>&1 & )
+  # Poll with telemetry. Attempts 1-2 (2026-12-03) hung the full 900s:
+  # the installer's ONLY output was an NtRaiseHardError stub line - it
+  # raises a Windows hard-error dialog and waits on it forever. So:
+  # watch the prefix size; if nothing is written for 4 minutes, take a
+  # screenshot of the display (base64 in the log) so the dialog becomes
+  # visible, dump the log, and fail the attempt fast.
+  local waited=0 base_size last_size stall=0
+  base_size=$(du -sm "$WINEPREFIX/drive_c" 2>/dev/null | cut -f1); last_size=$base_size
   while [ ! -f "$TERMINAL_EXE" ] && [ "$waited" -lt 900 ]; do
-    sleep 5; waited=$((waited + 5))
-    if [ "$waited" -ge 180 ] && ! pgrep -f mt5setup >/dev/null 2>&1 && ! pgrep -x wineserver >/dev/null 2>&1; then
+    sleep 15; waited=$((waited + 15))
+    local now_size
+    now_size=$(du -sm "$WINEPREFIX/drive_c" 2>/dev/null | cut -f1)
+    if [ "$now_size" = "$last_size" ]; then stall=$((stall + 15)); else stall=0; last_size=$now_size; fi
+    if [ $((waited % 60)) -eq 0 ]; then
+      log "install poll: ${waited}s, prefix ${now_size}MB (start ${base_size}MB), stall ${stall}s"
+    fi
+    if [ "$stall" -ge 240 ]; then
+      log "Installer stalled (no files written for 240s) - capturing the display:"
+      if command -v import >/dev/null 2>&1; then
+        import -window root png:/tmp/shot.png >/dev/null 2>&1 || true
+        if [ -f /tmp/shot.png ]; then
+          echo "SHOT_B64_BEGIN"
+          base64 -w 76 /tmp/shot.png | sed 's/^/SHOT:/'
+          echo "SHOT_B64_END"
+        fi
+      fi
+      break
+    fi
+    if ! pgrep -f mt5setup >/dev/null 2>&1 && ! pgrep -x wineserver >/dev/null 2>&1; then
       log "Installer process died and terminal64.exe never appeared - failing this attempt fast."
       break
     fi
