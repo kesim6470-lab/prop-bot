@@ -41,10 +41,14 @@ RUN dpkg --add-architecture i386 \
 WORKDIR /opt/mt5
 
 # --- Create the Wine prefix ------------------------------------------------
+# wineboot can leave background Wine services running, so never WAIT on
+# wineserver (-w) at build time — it can hang forever (Railway build
+# 2026-12-03 stalled 19m here). Init under a timeout, then kill.
 RUN Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 & \
     sleep 2; \
-    wineboot --init; \
-    wineserver -w; \
+    timeout 240 wineboot --init || true; \
+    sleep 5; \
+    wineserver -k || true; \
     pkill Xvfb || true
 
 # --- Install MetaTrader 5 (official MetaQuotes installer) ------------------
