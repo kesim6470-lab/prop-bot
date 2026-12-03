@@ -25,13 +25,17 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DISPLAY=:99 \
     XDG_RUNTIME_DIR=/tmp/runtime-root
 
-# --- Wine (PINNED 8.0.2) + virtual display + helpers -----------------------
-# Wine is pinned to 8.0.2, the generation every working MT5 image
-# effectively runs: under Wine 11 the MT5 installer trips its own
-# anti-debug protection and blocks forever on a hidden dialog -
-# "A debugger has been found running in your system. Please, unload it
-# from memory and restart the program." (captured via +msgbox tracing,
-# 2026-12-03). Do not unpin without re-testing the installer.
+# --- Wine (STAGING, latest) + virtual display + helpers ------------------
+# Wine branch/generation is THE critical variable for MT5: current MT5
+# builds (6266+) strengthened their Themida-class anti-debug check, and
+# it false-triggers on OLD Wine (8.x, 10.x - even 11.0 stable) with the
+# dialog "A debugger has been found running in your system..." - after
+# which the program exits by design. Every verified working setup runs
+# Wine 11.x STAGING: MetaQuotes' own official Linux script installs
+# winehq-staging, hudsonventura's image runs wine-11.2 (Staging), and
+# A/B reports show the current installer blocked on stable but opening
+# normally on staging. (Rounds 4-8 here had it backwards: 8.0.2 stable
+# let the INSTALLER finish but the TERMINAL died on the dialog.)
 RUN dpkg --add-architecture i386 \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -41,8 +45,8 @@ RUN dpkg --add-architecture i386 \
  && wget -O /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key \
  && wget -NP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/ubuntu/dists/jammy/winehq-jammy.sources \
  && apt-get update \
- && apt-get install -y --install-recommends winehq-stable=8.0.2~jammy-1 wine-stable=8.0.2~jammy-1 wine-stable-amd64=8.0.2~jammy-1 wine-stable-i386=8.0.2~jammy-1 \
- && wine64 --version \
+ && apt-get install -y --install-recommends winehq-staging wine-staging wine-staging-amd64 wine-staging-i386 \
+ && (wine64 --version || wine --version) \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/mt5
