@@ -41,7 +41,7 @@ RUN dpkg --add-architecture i386 \
  && wget -O /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key \
  && wget -NP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/ubuntu/dists/jammy/winehq-jammy.sources \
  && apt-get update \
- && apt-get install -y --install-recommends winehq-stable=8.0.2~jammy-1 wine-stable=8.0.2~jammy-1 \
+ && apt-get install -y --install-recommends winehq-stable=8.0.2~jammy-1 wine-stable=8.0.2~jammy-1 wine-stable-amd64=8.0.2~jammy-1 wine-stable-i386=8.0.2~jammy-1 \
  && wine --version \
  && rm -rf /var/lib/apt/lists/*
 
