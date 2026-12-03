@@ -79,10 +79,33 @@ fi
 
 # ------------------------------------------------- first-boot MT5 install --
 # Runs only while terminal64.exe is missing from the volume prefix.
+# The prefix is healthy only when kernel32.dll exists inside it. A
+# wineboot killed mid-init (e.g. hanging on the first-run Mono/Gecko
+# prompt) leaves a half-built prefix where EVERY wine call fails with
+# "could not load kernel32.dll, status c0000135" — seen on the first
+# runtime boot (2026-12-03 08:27). So: check, wipe, re-init with the
+# Mono prompt disabled (WINEDLLOVERRIDES=mscoree=d, the gmag11 trick),
+# and verify — never proceed on a broken prefix.
+ensure_prefix() {
+  local k32="$WINEPREFIX/drive_c/windows/system32/kernel32.dll"
+  if [ -f "$k32" ]; then return 0; fi
+  log "Wine prefix missing/broken - (re)creating it..."
+  local try
+  for try in 1 2; do
+    wineserver -k >/dev/null 2>&1 || true
+    rm -rf "$WINEPREFIX"
+    mkdir -p "$WINEPREFIX"
+    WINEDLLOVERRIDES=mscoree=d WINEDEBUG=err timeout 240 wineboot --init || true
+    sleep 3; wineserver -k >/dev/null 2>&1 || true; sleep 2
+    if [ -f "$k32" ]; then log "Wine prefix OK."; return 0; fi
+    log "Prefix still broken after init attempt $try."
+  done
+  return 1
+}
+
 install_mt5() {
   log "Installing MT5 into the /data prefix (one-time)..."
-  timeout 300 wineboot --init || true
-  sleep 3; wineserver -k || true; sleep 2
+  ensure_prefix || return 1
   wine reg add "HKCU\\Software\\Wine" /v Version /t REG_SZ /d win10 /f || true
   wine reg add "HKCU\\Software\\Wine\\Drivers" /v Graphics /d x11 /f || true
   wineserver -k || true; sleep 2
@@ -100,7 +123,14 @@ install_mt5() {
   ls -la /tmp/mt5setup.exe
   log "Running the MT5 installer unattended (/auto)..."
   ( WINEDEBUG=err wine /tmp/mt5setup.exe /auto >/tmp/mt5-install.log 2>&1 & )
-  for i in $(seq 1 180); do [ -f "$TERMINAL_EXE" ] && break; sleep 5; done
+  local waited=0
+  while [ ! -f "$TERMINAL_EXE" ] && [ "$waited" -lt 900 ]; do
+    sleep 5; waited=$((waited + 5))
+    if [ "$waited" -ge 180 ] && ! pgrep -f mt5setup >/dev/null 2>&1 && ! pgrep -x wineserver >/dev/null 2>&1; then
+      log "Installer process died and terminal64.exe never appeared - failing this attempt fast."
+      break
+    fi
+  done
   sleep 10
   wineserver -k || true
   echo "---- mt5setup output ----"; cat /tmp/mt5-install.log || true
