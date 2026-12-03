@@ -378,6 +378,16 @@ fi
 
 LAUNCH_STYLE="A"
 start_terminal() {
+  # Seed the pre-searched server directory BEFORE the process starts:
+  # if the account is first presented while only the stock 26 KB
+  # directory exists, MT5 parks it as unreachable and never retries.
+  if [ -f /opt/mt5/servers.dat ] && [ -f "$TERMINAL_DIR/Config/servers.dat" ]; then
+    CUR_SZ="$(stat -c %s "$TERMINAL_DIR/Config/servers.dat" 2>/dev/null || echo 0)"
+    if [ "$CUR_SZ" -lt 100000 ]; then
+      cp -f /opt/mt5/servers.dat "$TERMINAL_DIR/Config/servers.dat" 2>/dev/null || true
+      log "Seeded servers.dat before start: $CUR_SZ -> $(stat -c %s "$TERMINAL_DIR/Config/servers.dat" 2>/dev/null || echo '?') bytes."
+    fi
+  fi
   log "Starting MT5 terminal (portable, startup.ini, style $LAUNCH_STYLE)..."
   if [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ]; then EX5_MISSING_AT_START=0; else EX5_MISSING_AT_START=1; fi
   case "$LAUNCH_STYLE" in
