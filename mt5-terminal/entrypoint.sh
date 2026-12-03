@@ -505,41 +505,33 @@ while true; do
     sleep 2
     start_terminal
   fi
-  # Round 19 one-shot: open MT5's own "Login to Trade Account" dialog and
-  # submit it, so the terminal performs the server search the config-file
-  # login skips. Watchdog paused throughout; aborts if the dialog is absent.
+  # Round 20 one-shot RECON2 (pure reads, NO GUI): dump the FULL terminal
+  # journal unfiltered, and probe servers.dat / accounts.dat for the
+  # Exness server name - settles whether the server is even known.
   if [ "$GUI_LOGIN_AT" != "0" ] && [ "$GUI_LOGIN_DONE" = "0" ] && [ "$(date +%s)" -ge "$GUI_LOGIN_AT" ]; then
     GUI_LOGIN_DONE=1
-    log "GUI-LOGIN: starting one-shot login-dialog submit (watchdog paused)."
-    touch /tmp/wd_pause
-    sleep 3
-    MWID="$(xdotool search --onlyvisible --name "$LOGIN" 2>/dev/null | head -1)"
-    if [ -z "$MWID" ]; then
-      log "GUI-LOGIN: main window not found - aborting."
+    log "RECON2: full terminal journal + server-directory probe."
+    JF="$(ls -t "$TERMINAL_DIR/logs/"*.log "$TERMINAL_DIR/Logs/"*.log 2>/dev/null | head -1)"
+    if [ -n "$JF" ]; then
+      log "RECON2 JOURNAL-BEGIN file=$JF"
+      iconv -f UTF-16LE -t UTF-8 "$JF" 2>/dev/null | sed 's/^/J: /' | head -120
+      log "RECON2 JOURNAL-END"
     else
-      xdotool windowactivate --sync "$MWID" 2>/dev/null || true
-      eval "$(xdotool getwindowgeometry --shell "$MWID" 2>/dev/null)"
-      log "GUI-LOGIN: main window ${WIDTH}x${HEIGHT} at $X,$Y - clicking status-bar connection icon."
-      xdotool mousemove $((X + WIDTH - 40)) $((Y + HEIGHT - 15)) click 1 2>/dev/null || true
-      sleep 3
-      DID="$(xdotool search --onlyvisible --name 'Login to Trade Account' 2>/dev/null | head -1)"
-      if [ -z "$DID" ]; then
-        TITLES="$(for w in $(xdotool search --onlyvisible . 2>/dev/null); do xdotool getwindowname "$w" 2>/dev/null; done | sort -u | tr '\n' ';')"
-        log "GUI-LOGIN: login dialog did NOT appear - windows now: [$TITLES] - aborting."
-      else
-        log "GUI-LOGIN: login dialog open - submitting with the stored password."
-        eval "$(xdotool getwindowgeometry --shell "$DID" 2>/dev/null)"
-        xdotool windowactivate --sync "$DID" 2>/dev/null || true
-        xdotool mousemove $((X + WIDTH/2)) $((Y + 100)) click 1 2>/dev/null || true
-        xdotool key ctrl+a 2>/dev/null || true
-        xdotool type --delay 40 -- "$PASSWORD" 2>/dev/null || true
-        xdotool key Return 2>/dev/null || true
-        log "GUI-LOGIN: submitted - watching for authorization lines and the EA link report."
-        sleep 5
-      fi
+      log "RECON2: no terminal journal file found."
     fi
-    rm -f /tmp/wd_pause
-    log "GUI-LOGIN: done (watchdog resumed)."
+    if [ -f "$TERMINAL_DIR/Config/servers.dat" ]; then
+      HITS="$(strings -e l "$TERMINAL_DIR/Config/servers.dat" 2>/dev/null | grep -ai 'exness' | head -5 | tr '\n' ';')"
+      log "RECON2 servers.dat size=$(stat -c %s "$TERMINAL_DIR/Config/servers.dat") exness_hits=[$HITS]"
+    fi
+    if [ -f "$TERMINAL_DIR/Config/accounts.dat" ]; then
+      HITS2="$(strings -e l "$TERMINAL_DIR/Config/accounts.dat" 2>/dev/null | grep -ai 'exness' | head -5 | tr '\n' ';')"
+      log "RECON2 accounts.dat exness_hits=[$HITS2]"
+    fi
+    if [ -f "$TERMINAL_DIR/Config/terminal.ini" ]; then
+      log "RECON2 terminal.ini [Common] section:"
+      iconv -f UTF-16LE -t UTF-8 "$TERMINAL_DIR/Config/terminal.ini" 2>/dev/null | awk '/^\[Common\]/{f=1} /^\[/{if($0!~/Common/)f=0} f' | grep -vai 'assword' | sed 's/^/INI: /' | head -20
+    fi
+    log "RECON2: done."
   fi
   # One-shot capture of the MT5 window a minute after the second start.
   if [ "$SECOND_START_SHOT" != "0" ] && [ "$(date +%s)" -ge "$SECOND_START_SHOT" ]; then
