@@ -21,7 +21,7 @@ FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive \
     WINEARCH=win64 \
     WINEDEBUG=-all \
-    WINEPREFIX=/opt/mt5/wineprefix \
+    WINEPREFIX=/data/wineprefix \
     DISPLAY=:99 \
     XDG_RUNTIME_DIR=/tmp/runtime-root
 
@@ -36,7 +36,7 @@ RUN dpkg --add-architecture i386 \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates wget gnupg xvfb x11vnc cabextract unzip fonts-liberation \
-      curl jq file x11-utils xfonts-base libvulkan1 procps imagemagick \
+      curl jq file x11-utils xdotool xfonts-base libvulkan1 procps imagemagick \
  && mkdir -pm755 /etc/apt/keyrings \
  && wget -O /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key \
  && wget -NP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/ubuntu/dists/jammy/winehq-jammy.sources \

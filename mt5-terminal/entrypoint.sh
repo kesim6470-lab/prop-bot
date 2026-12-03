@@ -71,6 +71,33 @@ else
   cat /var/log/xvfb.log || true
 fi
 
+# ------------------------------------------------- dialog watchdog --------
+# MT5's protection pops a modal message box under Wine ("A debugger has
+# been found running in your system...") that waits forever for a click
+# nobody can give - it froze the installer child, the first terminal
+# launch and MetaEditor in earlier rounds. The watchdog dismisses small
+# dialog windows (anything <=900x500 that is not the desktop) by
+# focusing them and pressing Return, and logs what it dismissed.
+dialog_watchdog() {
+  while true; do
+    for wid in $(xdotool search --onlyvisible . 2>/dev/null); do
+      geo="$(xdotool getwindowgeometry --shell "$wid" 2>/dev/null)" || continue
+      w="$(printf '%s' "$geo" | grep '^WIDTH=' | cut -d= -f2)"
+      h="$(printf '%s' "$geo" | grep '^HEIGHT=' | cut -d= -f2)"
+      [ -n "$w" ] && [ -n "$h" ] || continue
+      if [ "$w" -le 900 ] && [ "$h" -le 500 ]; then
+        name="$(xdotool getwindowname "$wid" 2>/dev/null)"
+        case "$name" in *Desktop*|*desktop*) continue ;; esac
+        xdotool windowactivate --sync "$wid" key Return 2>/dev/null || true
+        log "Watchdog dismissed a dialog window ('$name', ${w}x${h}) with Return."
+      fi
+    done
+    sleep 2
+  done
+}
+dialog_watchdog &
+log "Dialog watchdog running."
+
 # Optional VNC (one-time GUI steps: check login, set the WebRequest
 # whitelist). Only starts when VNC_PASSWORD is set. On Railway you would
 # need a TCP proxy on port 5900 to reach it; locally it just works.
@@ -114,6 +141,8 @@ install_mt5() {
   log "Installing MT5 into the /data prefix (one-time)..."
   ensure_prefix || return 1
   wine64 reg add "HKCU\\Software\\Wine" /v Version /t REG_SZ /d win10 /f || true
+  wine64 reg delete "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug" /f || true
+  wine64 reg add "HKCU\\Software\\Wine\\WineDbg" /v ShowCrashDialog /t REG_DWORD /d 0 /f || true
   wine64 reg add "HKCU\\Software\\Wine\\Drivers" /v Graphics /d x11 /f || true
   wine64 reg delete "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug" /f || true
   wineserver -k || true; sleep 2
@@ -170,7 +199,13 @@ install_mt5() {
       break
     fi
   done
-  sleep 10
+  if [ -f "$TERMINAL_EXE" ]; then
+    log "terminal64.exe present - waiting for the installer to finish on its own (no early kill)..."
+    local fin=0
+    while pgrep -f mt5setup >/dev/null 2>&1 && [ "$fin" -lt 300 ]; do sleep 10; fin=$((fin + 10)); done
+    log "Installer processes done after ${fin}s extra. Prefix now $(du -sm "$WINEPREFIX/drive_c" 2>/dev/null | cut -f1)MB."
+    sleep 10
+  fi
   wineserver -k || true
   echo "---- mt5setup output ----"; cat /tmp/mt5-install.log || true
   [ -f "$TERMINAL_EXE" ]
@@ -190,18 +225,11 @@ fi
 # (the installer alone does not unpack it; MetaEditor needs it).
 mkdir -p "$TERMINAL_DIR/MQL5/Experts"
 cp /opt/mt5/PropBot.mq5 "$TERMINAL_DIR/MQL5/Experts/PropBot.mq5"
-if [ ! -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ]; then
-  log "First terminal launch to unpack MQL5 libraries..."
-  wine64 "$TERMINAL_EXE" /portable >/tmp/mt5-first-launch.log 2>&1 &
-  for i in $(seq 1 60); do [ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && break; sleep 5; done
-  wineserver -k || true; sleep 3
-  if [ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ]; then
-    log "MQL5 libraries unpacked OK."
-  else
-    log "WARNING: MQL5 libraries still not unpacked after first launch."
-  fi
-  echo "---- first-launch output ----"; cat /tmp/mt5-first-launch.log || true
-fi
+# NOTE: no separate first-launch here. The supervisor's terminal run
+# unpacks the MQL5 stdlib while it stays up (the old 300s launch-then-
+# kill never let it finish, and the compile below blocked boot forever
+# when MetaEditor hit the protection dialog). Compile is a deferred,
+# timeout-wrapped job inside the supervisor loop.
 
 # ------------------------------------------------- EA preset (.set file) ----
 # Input names are the EA's real ones (ea/PropBot.mq5):
@@ -244,23 +272,11 @@ write_ini() {
   log "Wrote startup.ini (login=$login, server=$server, symbol=$MT5_SYMBOL, period=$MT5_PERIOD)"
 }
 
-# ------------------------------------------------------- compile fallback ---
+# ------------------------------------------------------- compile (deferred) -
 METAEDITOR_EXE=""
 for cand in "$TERMINAL_DIR/MetaEditor64.exe" "$TERMINAL_DIR/metaeditor64.exe"; do
   [ -f "$cand" ] && METAEDITOR_EXE="$cand" && break
 done
-if [ ! -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -n "$METAEDITOR_EXE" ]; then
-  log "PropBot.ex5 missing - trying MetaEditor compile ($METAEDITOR_EXE)..."
-  wine64 "$METAEDITOR_EXE" \
-    /compile:"$WIN_TERMINAL_DIR\\MQL5\\Experts\\PropBot.mq5" \
-    /log:"C:\\compile.log" >/dev/null 2>&1 || true
-  wineserver -k || true
-  if [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ]; then
-    log "Compile OK: PropBot.ex5"
-  else
-    log "WARNING: still no PropBot.ex5 - attach/compile once via MetaEditor over VNC (see README)."
-  fi
-fi
 
 # ------------------------------------------------------------- supervisor ---
 cleanup() { log "Stopping..."; wineserver -k || true; }
@@ -269,11 +285,14 @@ trap cleanup TERM INT
 cd "$TERMINAL_DIR"
 TERM_PID=""
 LAST_SIG=""
+EX5_MISSING_AT_START=0
+COMPILE_NEXT=0
 log "Install inventory: terminal=$([ -f "$TERMINAL_EXE" ] && echo yes || echo NO), metaeditor=$([ -n "$METAEDITOR_EXE" ] && echo yes || echo NO), PropBot.ex5=$([ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && echo yes || echo NO), stdlib=$([ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && echo yes || echo NO)"
 log "Supervisor up: polling $BACKEND_URL/api/terminal/config every 30s for the owner's MT5 connection (dashboard in-page login)."
 
 start_terminal() {
   log "Starting MT5 terminal (portable, startup.ini)..."
+  if [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ]; then EX5_MISSING_AT_START=0; else EX5_MISSING_AT_START=1; fi
   wine64 "$TERMINAL_EXE" /portable /config:"$WIN_TERMINAL_DIR\\startup.ini" &
   TERM_PID=$!
 }
@@ -311,6 +330,36 @@ while true; do
       stop_terminal
       LAST_SIG=""
     fi
+  fi
+  # Deferred EA compile: never blocks the supervisor; retried at most
+  # every 10 minutes until PropBot.ex5 exists. The running terminal
+  # unpacks the stdlib this compile needs.
+  if [ ! -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -n "$METAEDITOR_EXE" ]; then
+    NOW_S="$(date +%s)"
+    if [ "$NOW_S" -ge "$COMPILE_NEXT" ]; then
+      COMPILE_NEXT=$((NOW_S + 600))
+      log "Trying MetaEditor compile (timeout 180s)..."
+      timeout 180 wine64 "$METAEDITOR_EXE" \
+        /compile:"$WIN_TERMINAL_DIR\\MQL5\\Experts\\PropBot.mq5" \
+        /log:"C:\\compile.log" >/tmp/compile-out.log 2>&1 || true
+      # NOTE: no wineserver -k here - the terminal shares this wineserver
+      # and must keep running.
+      if [ -f "$WINEPREFIX/drive_c/compile.log" ] && command -v iconv >/dev/null 2>&1; then
+        iconv -f UTF-16LE -t UTF-8 "$WINEPREFIX/drive_c/compile.log" 2>/dev/null | tail -n 4 | sed 's/^/COMPILE: /' || true
+      fi
+      if [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ]; then
+        log "Compile OK: PropBot.ex5"
+      else
+        log "Compile produced no .ex5 yet (stdlib may still be unpacking) - will retry."
+      fi
+    fi
+  fi
+  # If the terminal started before the .ex5 existed, restart it once so
+  # the EA attaches.
+  if [ "$EX5_MISSING_AT_START" = "1" ] && [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -n "$TERM_PID" ]; then
+    log "PropBot.ex5 now exists - restarting the terminal so the EA attaches."
+    stop_terminal
+    start_terminal
   fi
   # Show the EA's own journal lines (init result, WebRequest errors)
   # in the deploy log - this is the only window into the terminal.
