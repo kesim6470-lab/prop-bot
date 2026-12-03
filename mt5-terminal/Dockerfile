@@ -62,15 +62,20 @@ RUN Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 & \
 RUN wget -q -O /opt/mt5/mt5setup.exe \
       https://download.mql5.com/cdn/web/metaquotes.ltd/mt5/mt5setup.exe \
  && ls -la /opt/mt5/mt5setup.exe
+# Installer run, round 2 (Railway build 2026-12-03 07:09): the download
+# raced no longer, but the installer log held a single line —
+# "error: XDG_RUNTIME_DIR not set in the environment" — and terminal64.exe
+# never appeared in 12.5 min of polling. So: set XDG_RUNTIME_DIR (and
+# create it), and run the installer in the FOREGROUND under a timeout,
+# the way MetaQuotes' own mt5linux script does, instead of backgrounding
+# it and polling.
+RUN mkdir -p /tmp/runtime-root && chmod 700 /tmp/runtime-root
+ENV XDG_RUNTIME_DIR=/tmp/runtime-root
 RUN Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 & \
     sleep 2; \
-    wine /opt/mt5/mt5setup.exe >/tmp/mt5-install.log 2>&1 & \
-    for i in $(seq 1 150); do \
-      if [ -f "$WINEPREFIX/drive_c/Program Files/MetaTrader 5/terminal64.exe" ]; then break; fi; \
-      sleep 5; \
-    done; \
-    sleep 10; \
-    pkill -f mt5setup.exe || true; wineserver -k || true; pkill Xvfb || true; \
+    timeout 900 wine /opt/mt5/mt5setup.exe >/tmp/mt5-install.log 2>&1 || true; \
+    sleep 5; \
+    wineserver -k || true; pkill Xvfb || true; \
     echo "---- mt5setup output ----"; cat /tmp/mt5-install.log || true; \
     test -f "$WINEPREFIX/drive_c/Program Files/MetaTrader 5/terminal64.exe"
 
