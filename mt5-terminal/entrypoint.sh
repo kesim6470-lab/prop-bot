@@ -341,9 +341,11 @@ BISECT_DONE=0
 NEED_SECOND_START=0
 SECOND_START_AT=0
 SECOND_START_SHOT=0
+RECON_AT=0
+RECON_DONE=0
 run_bisect() {
   local blogin="$1" style title hits cmdline
-  for style in A B C; do
+  for style in B A C; do
     LAUNCH_STYLE="$style"
     start_terminal
     sleep 5
@@ -453,6 +455,7 @@ while true; do
   if [ "$NEED_SECOND_START" = "1" ] && [ "$(date +%s)" -ge "$SECOND_START_AT" ] && [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -n "$TERM_PID" ]; then
     NEED_SECOND_START=0
     SECOND_START_SHOT=$(( $(date +%s) + 60 ))
+    RECON_AT=$(( $(date +%s) + 120 ))
     log "Post-login restart: first login done and symbols cached - restarting so [StartUp] opens XAUUSD and attaches the EA."
     stop_terminal
     sleep 2
@@ -462,6 +465,7 @@ while true; do
   if [ "$SECOND_START_SHOT" != "0" ] && [ "$(date +%s)" -ge "$SECOND_START_SHOT" ]; then
     SECOND_START_SHOT=0
     MWID="$(xdotool search --name 'Exness' 2>/dev/null | head -1)"
+    # (window found; emit_shot below numbers the lines)
     [ -z "$MWID" ] && MWID="$(xdotool search --name 'MetaTrader' 2>/dev/null | head -1)"
     [ -z "$MWID" ] && log "Window capture: no MT5 window found by name."
     if [ -n "$MWID" ] && ! command -v xwd >/dev/null 2>&1; then log "Window capture: xwd missing."; MWID=""; fi
@@ -472,10 +476,45 @@ while true; do
         if [ -s /tmp/mt5win.png ]; then
           log "MT5 window capture after second start:"
           echo "SHOT_B64_BEGIN"
-          base64 -w 76 /tmp/mt5win.png | sed 's/^/SHOT:/'
+          base64 -w 76 /tmp/mt5win.png | awk '{printf "SHOT%04d:%s\n", NR, $0}'
           echo "SHOT_B64_END"
         fi
       fi
+    fi
+  fi
+  if [ "$RECON_AT" != "0" ] && [ "$RECON_DONE" = "0" ] && [ "$(date +%s)" -ge "$RECON_AT" ]; then
+    RECON_DONE=1
+    log "RECON: Config dir: $(ls -la "$TERMINAL_DIR/Config/" 2>/dev/null | awk '{print $5, $9}' | tr '\n' ';')"
+    for ini in "$TERMINAL_DIR/Config/"*.ini; do
+      [ -f "$ini" ] || continue
+      iconv -f UTF-16LE -t UTF-8 "$ini" 2>/dev/null | grep -aiE 'webrequest|expert|allow|url' | head -20 | while IFS= read -r line; do log "CONFIG-DUMP $(basename "$ini"): $line"; done
+    done
+    TINI="$TERMINAL_DIR/Config/terminal.ini"
+    if [ -f "$TINI" ]; then
+      LINES="$(iconv -f UTF-16LE -t UTF-8 "$TINI" 2>/dev/null | wc -l)"
+      log "RECON: terminal.ini has $LINES lines; sections: $(iconv -f UTF-16LE -t UTF-8 "$TINI" 2>/dev/null | grep -a '^\[' | tr '\n' ';')"
+    fi
+    # Options dialog screenshot (open, shoot, close - no clicks yet).
+    MWID2="$(xdotool search --name 'Exness' 2>/dev/null | head -1)"
+    if [ -n "$MWID2" ]; then
+      xdotool windowactivate --sync "$MWID2" 2>/dev/null || true
+      xdotool key --window "$MWID2" ctrl+o 2>/dev/null || true
+      sleep 3
+      OWID="$(xdotool search --name 'Options' 2>/dev/null | head -1)"
+      log "RECON: Options window id: ${OWID:-none}; all windows: $(for w in $(xdotool search --onlyvisible . 2>/dev/null); do xdotool getwindowname "$w" 2>/dev/null; done | sort -u | tr '\n' ';')"
+      if [ -n "$OWID" ] && command -v xwd >/dev/null 2>&1; then
+        xwd -silent -id "$OWID" -out /tmp/opts.xwd 2>/dev/null || true
+        if [ -s /tmp/opts.xwd ] && command -v convert >/dev/null 2>&1; then
+          convert xwd:/tmp/opts.xwd png:/tmp/opts.png 2>/dev/null || true
+          if [ -s /tmp/opts.png ]; then
+            log "Options dialog capture:"
+            echo "OSHOT_B64_BEGIN"
+            base64 -w 76 /tmp/opts.png | awk '{printf "OSHOT%04d:%s\n", NR, $0}'
+            echo "OSHOT_B64_END"
+          fi
+        fi
+      fi
+      xdotool key Escape 2>/dev/null || true
     fi
   fi
   if [ "$EX5_MISSING_AT_START" = "1" ] && [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -n "$TERM_PID" ]; then
@@ -487,10 +526,16 @@ while true; do
   # (init result, WebRequest errors) in the deploy log - together they
   # are the only window into the terminal.
   TERM_LOG="$(ls -t "$TERMINAL_DIR/logs/"*.log "$TERMINAL_DIR/Logs/"*.log 2>/dev/null | head -1)"
+  TERM_SIG=""
+  [ -n "$TERM_LOG" ] && TERM_SIG="$(stat -c '%s-%Y' "$TERM_LOG" 2>/dev/null)"
+  if [ "$TERM_SIG" != "${LAST_TERM_SIG:-}" ]; then LAST_TERM_SIG="$TERM_SIG"; else TERM_LOG=""; fi
   if [ -n "$TERM_LOG" ] && command -v iconv >/dev/null 2>&1; then
     iconv -f UTF-16LE -t UTF-8 "$TERM_LOG" 2>/dev/null | tail -n 4 | sed 's/^/TERM-LOG: /' || true
   fi
   LATEST_LOG="$(ls -t "$TERMINAL_DIR/MQL5/logs/"*.log "$TERMINAL_DIR/MQL5/Logs/"*.log 2>/dev/null | head -1)"
+  EA_SIG=""
+  [ -n "$LATEST_LOG" ] && EA_SIG="$(stat -c '%s-%Y' "$LATEST_LOG" 2>/dev/null)"
+  if [ "$EA_SIG" != "${LAST_EA_SIG:-}" ]; then LAST_EA_SIG="$EA_SIG"; else LATEST_LOG=""; fi
   if [ -n "$LATEST_LOG" ] && command -v iconv >/dev/null 2>&1; then
     iconv -f UTF-16LE -t UTF-8 "$LATEST_LOG" 2>/dev/null | tail -n 6 | sed 's/^/EA-LOG: /' || true
   fi
