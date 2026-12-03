@@ -54,17 +54,24 @@ RUN Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 & \
 # --- Install MetaTrader 5 (official MetaQuotes installer) ------------------
 # The installer is GUI-driven; under Xvfb it installs largely unattended.
 # We poll for terminal64.exe instead of trusting the installer's exit code.
+# The download is its OWN step: in the first combined version, shell
+# precedence backgrounded `wget && Xvfb` together, so wine could start
+# before mt5setup.exe had finished downloading (Railway builds
+# 2026-12-03: installer step waited the full 10m, terminal64.exe never
+# appeared, installer output was discarded so nothing explained why).
 RUN wget -q -O /opt/mt5/mt5setup.exe \
       https://download.mql5.com/cdn/web/metaquotes.ltd/mt5/mt5setup.exe \
- && Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 & \
+ && ls -la /opt/mt5/mt5setup.exe
+RUN Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 & \
     sleep 2; \
-    (wine /opt/mt5/mt5setup.exe >/dev/null 2>&1 &); \
-    for i in $(seq 1 120); do \
+    wine /opt/mt5/mt5setup.exe >/tmp/mt5-install.log 2>&1 & \
+    for i in $(seq 1 150); do \
       if [ -f "$WINEPREFIX/drive_c/Program Files/MetaTrader 5/terminal64.exe" ]; then break; fi; \
       sleep 5; \
     done; \
     sleep 10; \
     pkill -f mt5setup.exe || true; wineserver -k || true; pkill Xvfb || true; \
+    echo "---- mt5setup output ----"; cat /tmp/mt5-install.log || true; \
     test -f "$WINEPREFIX/drive_c/Program Files/MetaTrader 5/terminal64.exe"
 
 # --- PropBot EA: copy source in, compile best-effort -----------------------
