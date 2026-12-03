@@ -116,6 +116,7 @@ class Account(Base):
     risk_pct = Column(Float, nullable=True)
     daily_loss_pct = Column(Float, nullable=True)
     max_dd_pct = Column(Float, nullable=True)
+    profit_target_pct = Column(Float, default=10.0)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
 
@@ -190,6 +191,31 @@ class TerminalCredential(Base):
 Base.metadata.create_all(bind=engine)
 
 
+def _run_startup_migrations() -> None:
+    """Idempotent additive migrations for tables created before a column
+    existed (create_all never alters existing tables). Safe on SQLite and
+    Postgres; never crashes startup — a failure is logged and the app
+    keeps running with the model default."""
+    try:
+        from sqlalchemy import inspect as _inspect
+        from sqlalchemy import text as _text
+
+        columns = {c["name"] for c in _inspect(engine).get_columns("accounts")}
+        if "profit_target_pct" not in columns:
+            with engine.begin() as conn:
+                conn.execute(
+                    _text(
+                        "ALTER TABLE accounts "
+                        "ADD COLUMN profit_target_pct FLOAT DEFAULT 10.0"
+                    )
+                )
+    except Exception as exc:  # pragma: no cover - defensive startup guard
+        print(f"startup migration skipped: {exc}")
+
+
+_run_startup_migrations()
+
+
 # --------------------------------------------------------------------------
 # Request/response schemas
 # --------------------------------------------------------------------------
@@ -247,6 +273,7 @@ class AccountIn(BaseModel):
     risk_pct: Optional[float] = None
     daily_loss_pct: Optional[float] = None
     max_dd_pct: Optional[float] = None
+    profit_target_pct: Optional[float] = None
 
 
 class AuthIn(BaseModel):
@@ -337,6 +364,9 @@ def account_config(account: Account) -> dict[str, Any]:
         "risk_pct": account.risk_pct if account.risk_pct is not None else -1,
         "daily_loss_pct": account.daily_loss_pct if account.daily_loss_pct is not None else -1,
         "max_dd_pct": account.max_dd_pct if account.max_dd_pct is not None else -1,
+        "profit_target_pct": account.profit_target_pct
+        if account.profit_target_pct is not None
+        else 10.0,
     }
 
 
@@ -349,6 +379,7 @@ def default_config(login: str) -> dict[str, Any]:
         "risk_pct": -1,
         "daily_loss_pct": -1,
         "max_dd_pct": -1,
+        "profit_target_pct": 10.0,
     }
 
 
@@ -593,6 +624,10 @@ def register_account(payload: AccountIn, db: Session = Depends(get_db)) -> dict[
     account.risk_pct = payload.risk_pct
     account.daily_loss_pct = payload.daily_loss_pct
     account.max_dd_pct = payload.max_dd_pct
+    if payload.profit_target_pct is not None:
+        account.profit_target_pct = payload.profit_target_pct
+    elif account.profit_target_pct is None:
+        account.profit_target_pct = 10.0
     db.commit()
     return account_config(account) | {
         "server": account.server,
@@ -637,9 +672,13 @@ def dashboard(db: Session = Depends(get_db)) -> dict[str, Any]:
             "risk_pct": account.risk_pct,
             "daily_loss_pct": account.daily_loss_pct,
             "max_dd_pct": account.max_dd_pct,
+            "profit_target_pct": account.profit_target_pct
+            if account.profit_target_pct is not None
+            else 10.0,
             "status": "OFFLINE",
             "telemetry": None,
             "positions": [],
+            "history": [],
         }
         if latest is not None:
             latest_ts = as_utc(latest.ts)
@@ -663,6 +702,23 @@ def dashboard(db: Session = Depends(get_db)) -> dict[str, Any]:
                 entry["positions"] = json.loads(latest.positions or "[]")
             except json.JSONDecodeError:
                 entry["positions"] = []
+            # Equity/balance history for the chart: most recent 300
+            # points, returned oldest-first.
+            history_rows = (
+                db.query(Telemetry)
+                .filter(Telemetry.login == account.login)
+                .order_by(desc(Telemetry.ts))
+                .limit(300)
+                .all()
+            )
+            entry["history"] = [
+                {
+                    "ts": as_utc(row.ts).isoformat() if row.ts else None,
+                    "balance": row.balance,
+                    "equity": row.equity,
+                }
+                for row in reversed(history_rows)
+            ]
         accounts_out.append(entry)
 
     trades = (
