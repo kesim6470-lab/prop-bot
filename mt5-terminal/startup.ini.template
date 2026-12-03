@@ -20,7 +20,7 @@ Server=__MT5_SERVER__
 KeepPrivate=1
 
 [StartUp]
-Expert=Experts\PropBot
+Expert=PropBot
 ExpertParameters=PropBot.set
 Symbol=__MT5_SYMBOL__
 Period=__MT5_PERIOD__

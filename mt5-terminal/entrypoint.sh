@@ -461,7 +461,10 @@ while true; do
   # One-shot capture of the MT5 window a minute after the second start.
   if [ "$SECOND_START_SHOT" != "0" ] && [ "$(date +%s)" -ge "$SECOND_START_SHOT" ]; then
     SECOND_START_SHOT=0
-    MWID="$(xdotool search --name 'MetaTrader 5' 2>/dev/null | head -1)"
+    MWID="$(xdotool search --name 'Exness' 2>/dev/null | head -1)"
+    [ -z "$MWID" ] && MWID="$(xdotool search --name 'MetaTrader' 2>/dev/null | head -1)"
+    [ -z "$MWID" ] && log "Window capture: no MT5 window found by name."
+    if [ -n "$MWID" ] && ! command -v xwd >/dev/null 2>&1; then log "Window capture: xwd missing."; MWID=""; fi
     if [ -n "$MWID" ] && command -v xwd >/dev/null 2>&1; then
       xwd -silent -id "$MWID" -out /tmp/mt5win.xwd 2>/dev/null || true
       if [ -s /tmp/mt5win.xwd ] && command -v convert >/dev/null 2>&1; then
