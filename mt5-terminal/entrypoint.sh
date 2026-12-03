@@ -314,11 +314,48 @@ COMPILE_NEXT=0
 log "Install inventory: terminal=$([ -f "$TERMINAL_EXE" ] && echo yes || echo NO), metaeditor=$([ -n "$METAEDITOR_EXE" ] && echo yes || echo NO), PropBot.ex5=$([ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && echo yes || echo NO), stdlib=$([ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && echo yes || echo NO)"
 log "Supervisor up: polling $BACKEND_URL/api/terminal/config every 30s for the owner's MT5 connection (dashboard in-page login)."
 
+LAUNCH_STYLE="A"
 start_terminal() {
-  log "Starting MT5 terminal (portable, startup.ini)..."
+  log "Starting MT5 terminal (portable, startup.ini, style $LAUNCH_STYLE)..."
   if [ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ]; then EX5_MISSING_AT_START=0; else EX5_MISSING_AT_START=1; fi
-  "$WINE_BIN" "$TERMINAL_EXE" /portable /config:"$WIN_TERMINAL_DIR\\startup.ini" &
+  case "$LAUNCH_STYLE" in
+    B) cp "$TERMINAL_DIR/startup.ini" "$WINEPREFIX/drive_c/startup.ini" 2>/dev/null || true
+       "$WINE_BIN" "$TERMINAL_EXE" /portable /config:"C:\\startup.ini" & ;;
+    C) "$WINE_BIN" "$TERMINAL_EXE" /portable /config:startup.ini & ;;
+    *) "$WINE_BIN" "$TERMINAL_EXE" /portable /config:"$WIN_TERMINAL_DIR\\startup.ini" & ;;
+  esac
   TERM_PID=$!
+}
+
+# One-time launch-style bisect (lab protocol, run in production where a
+# working terminal exists): try styles A/B/C with the real credentials,
+# ~100s each; a style is CONSUMED when the terminal journal shows the
+# login/server being used or the window title gains the login number.
+# The winner is adopted for the rest of this deployment.
+BISECT_DONE=0
+run_bisect() {
+  local blogin="$1" style title hits cmdline
+  for style in A B C; do
+    LAUNCH_STYLE="$style"
+    start_terminal
+    sleep 5
+    cmdline="$(tr '\0' ' ' < /proc/$TERM_PID/cmdline 2>/dev/null || echo '?')"
+    [ "$style" = "A" ] && log "BISECT A argv: $cmdline"
+    sleep 95
+    title="$(for wid in $(xdotool search --onlyvisible . 2>/dev/null); do xdotool getwindowname "$wid" 2>/dev/null; done | sort -u | tr '\n' ';')"
+    hits="$(iconv -f UTF-16LE -t UTF-8 "$TERMINAL_DIR/logs/"*.log "$TERMINAL_DIR/Logs/"*.log 2>/dev/null | grep -aiE "$blogin|authoriz|Exness" | tail -n 3 | tr '\n' ';')"
+    log "BISECT $style: title=[$title] journal_hits=[$hits] servers.dat=$([ -f "$TERMINAL_DIR/Config/servers.dat" ] && stat -c %s "$TERMINAL_DIR/Config/servers.dat" || echo MISSING)"
+    if [ -n "$hits" ] || printf '%s' "$title" | grep -q "$blogin"; then
+      log "BISECT $style: CONSUMED - adopting style $style."
+      return 0
+    fi
+    log "BISECT $style: not consumed."
+    stop_terminal
+    sleep 3
+  done
+  LAUNCH_STYLE="A"
+  log "BISECT: no style consumed the config - falling back to A; the servers.dat / GUI-login route is next."
+  start_terminal
 }
 
 stop_terminal() {
@@ -343,7 +380,12 @@ while true; do
       stop_terminal
       write_ini "$LOGIN" "$PASSWORD" "$SERVER"
       LAST_SIG="$SIG"
-      start_terminal
+      if [ "$BISECT_DONE" = "0" ]; then
+        BISECT_DONE=1
+        run_bisect "$LOGIN"
+      else
+        start_terminal
+      fi
     elif [ -z "$TERM_PID" ] || ! kill -0 "$TERM_PID" 2>/dev/null; then
       log "Terminal not running - (re)starting it."
       start_terminal
