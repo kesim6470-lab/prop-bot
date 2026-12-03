@@ -96,6 +96,7 @@ dialog_watchdog() {
   declare -A seen_count
   local last_shot=0 wid geo w h name cnt now
   while true; do
+    if [ -f /tmp/wd_pause ]; then sleep 2; continue; fi
     for wid in $(xdotool search --onlyvisible . 2>/dev/null); do
       geo="$(xdotool getwindowgeometry --shell "$wid" 2>/dev/null)" || continue
       w="$(printf '%s' "$geo" | grep '^WIDTH=' | cut -d= -f2)"
@@ -383,6 +384,8 @@ BISECT_DONE=0
 NEED_SECOND_START=0
 SECOND_START_AT=0
 SECOND_START_SHOT=0
+GUI_LOGIN_AT=0
+GUI_LOGIN_DONE=0
 run_bisect() {
   local blogin="$1" style title hits cmdline
   for style in B A C; do
@@ -399,6 +402,7 @@ run_bisect() {
       log "BISECT $style: CONSUMED - adopting style $style."
       NEED_SECOND_START=1
       SECOND_START_AT=$(( $(date +%s) + 150 ))
+      GUI_LOGIN_AT=$(( $(date +%s) + 480 ))
       return 0
     fi
     log "BISECT $style: not consumed."
@@ -500,6 +504,42 @@ while true; do
     stop_terminal
     sleep 2
     start_terminal
+  fi
+  # Round 19 one-shot: open MT5's own "Login to Trade Account" dialog and
+  # submit it, so the terminal performs the server search the config-file
+  # login skips. Watchdog paused throughout; aborts if the dialog is absent.
+  if [ "$GUI_LOGIN_AT" != "0" ] && [ "$GUI_LOGIN_DONE" = "0" ] && [ "$(date +%s)" -ge "$GUI_LOGIN_AT" ]; then
+    GUI_LOGIN_DONE=1
+    log "GUI-LOGIN: starting one-shot login-dialog submit (watchdog paused)."
+    touch /tmp/wd_pause
+    sleep 3
+    MWID="$(xdotool search --onlyvisible --name "$LOGIN" 2>/dev/null | head -1)"
+    if [ -z "$MWID" ]; then
+      log "GUI-LOGIN: main window not found - aborting."
+    else
+      xdotool windowactivate --sync "$MWID" 2>/dev/null || true
+      eval "$(xdotool getwindowgeometry --shell "$MWID" 2>/dev/null)"
+      log "GUI-LOGIN: main window ${WIDTH}x${HEIGHT} at $X,$Y - clicking status-bar connection icon."
+      xdotool mousemove $((X + WIDTH - 40)) $((Y + HEIGHT - 15)) click 1 2>/dev/null || true
+      sleep 3
+      DID="$(xdotool search --onlyvisible --name 'Login to Trade Account' 2>/dev/null | head -1)"
+      if [ -z "$DID" ]; then
+        TITLES="$(for w in $(xdotool search --onlyvisible . 2>/dev/null); do xdotool getwindowname "$w" 2>/dev/null; done | sort -u | tr '\n' ';')"
+        log "GUI-LOGIN: login dialog did NOT appear - windows now: [$TITLES] - aborting."
+      else
+        log "GUI-LOGIN: login dialog open - submitting with the stored password."
+        eval "$(xdotool getwindowgeometry --shell "$DID" 2>/dev/null)"
+        xdotool windowactivate --sync "$DID" 2>/dev/null || true
+        xdotool mousemove $((X + WIDTH/2)) $((Y + 100)) click 1 2>/dev/null || true
+        xdotool key ctrl+a 2>/dev/null || true
+        xdotool type --delay 40 -- "$PASSWORD" 2>/dev/null || true
+        xdotool key Return 2>/dev/null || true
+        log "GUI-LOGIN: submitted - watching for authorization lines and the EA link report."
+        sleep 5
+      fi
+    fi
+    rm -f /tmp/wd_pause
+    log "GUI-LOGIN: done (watchdog resumed)."
   fi
   # One-shot capture of the MT5 window a minute after the second start.
   if [ "$SECOND_START_SHOT" != "0" ] && [ "$(date +%s)" -ge "$SECOND_START_SHOT" ]; then
