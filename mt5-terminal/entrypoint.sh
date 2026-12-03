@@ -195,6 +195,12 @@ if [ ! -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ]; then
   wine64 "$TERMINAL_EXE" /portable >/tmp/mt5-first-launch.log 2>&1 &
   for i in $(seq 1 60); do [ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && break; sleep 5; done
   wineserver -k || true; sleep 3
+  if [ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ]; then
+    log "MQL5 libraries unpacked OK."
+  else
+    log "WARNING: MQL5 libraries still not unpacked after first launch."
+  fi
+  echo "---- first-launch output ----"; cat /tmp/mt5-first-launch.log || true
 fi
 
 # ------------------------------------------------- EA preset (.set file) ----
@@ -239,9 +245,13 @@ write_ini() {
 }
 
 # ------------------------------------------------------- compile fallback ---
-if [ ! -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -f "$TERMINAL_DIR/metaeditor64.exe" ]; then
-  log "PropBot.ex5 missing - trying MetaEditor compile..."
-  wine64 "$TERMINAL_DIR/metaeditor64.exe" \
+METAEDITOR_EXE=""
+for cand in "$TERMINAL_DIR/MetaEditor64.exe" "$TERMINAL_DIR/metaeditor64.exe"; do
+  [ -f "$cand" ] && METAEDITOR_EXE="$cand" && break
+done
+if [ ! -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && [ -n "$METAEDITOR_EXE" ]; then
+  log "PropBot.ex5 missing - trying MetaEditor compile ($METAEDITOR_EXE)..."
+  wine64 "$METAEDITOR_EXE" \
     /compile:"$WIN_TERMINAL_DIR\\MQL5\\Experts\\PropBot.mq5" \
     /log:"C:\\compile.log" >/dev/null 2>&1 || true
   wineserver -k || true
@@ -259,6 +269,7 @@ trap cleanup TERM INT
 cd "$TERMINAL_DIR"
 TERM_PID=""
 LAST_SIG=""
+log "Install inventory: terminal=$([ -f "$TERMINAL_EXE" ] && echo yes || echo NO), metaeditor=$([ -n "$METAEDITOR_EXE" ] && echo yes || echo NO), PropBot.ex5=$([ -f "$TERMINAL_DIR/MQL5/Experts/PropBot.ex5" ] && echo yes || echo NO), stdlib=$([ -f "$TERMINAL_DIR/MQL5/Include/Trade/Trade.mqh" ] && echo yes || echo NO)"
 log "Supervisor up: polling $BACKEND_URL/api/terminal/config every 30s for the owner's MT5 connection (dashboard in-page login)."
 
 start_terminal() {
@@ -300,6 +311,12 @@ while true; do
       stop_terminal
       LAST_SIG=""
     fi
+  fi
+  # Show the EA's own journal lines (init result, WebRequest errors)
+  # in the deploy log - this is the only window into the terminal.
+  LATEST_LOG="$(ls -t "$TERMINAL_DIR/MQL5/Logs/"*.log 2>/dev/null | head -1)"
+  if [ -n "$LATEST_LOG" ] && command -v iconv >/dev/null 2>&1; then
+    iconv -f UTF-16LE -t UTF-8 "$LATEST_LOG" 2>/dev/null | tail -n 6 | sed 's/^/EA-LOG: /' || true
   fi
   sleep 30
 done
