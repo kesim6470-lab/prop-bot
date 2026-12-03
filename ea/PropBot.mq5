@@ -750,6 +750,13 @@ void OnTimer()
    FetchConfig();   // remote overrides + kill switch
    if(g_remoteKill) return; // positions already closed on receipt
    SendTelemetry();
+   MqlTick lt;
+   bool gotTick = SymbolInfoTick(_Symbol, lt);
+   Print("PropBot link: connected=", IntegerToString((int)TerminalInfoInteger(TERMINAL_CONNECTED)),
+         " server=", AccountInfoString(ACCOUNT_SERVER),
+         " ping=", IntegerToString((int)TerminalInfoInteger(TERMINAL_PING_LAST)),
+         " tick=", gotTick ? TimeToString(lt.time, TIME_SECONDS) : "none",
+         " balance=", DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2));
 }
 
 void OnTradeTransaction(const MqlTradeTransaction &trans,
