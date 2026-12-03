@@ -481,6 +481,9 @@ bool BridgeActive()
 
 int BridgeRequest(string method, string url, string body, string &response)
 {
+   static bool announced = false;
+   if(!announced) { announced = true; Print("PropBot: file bridge ACTIVE - backend traffic via MQL5/Files relay."); }
+{
    static int seq = 0;
    seq++;
    string path = url;
