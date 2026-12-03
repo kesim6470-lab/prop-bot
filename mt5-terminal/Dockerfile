@@ -77,8 +77,15 @@ ENV XDG_RUNTIME_DIR=/tmp/runtime-root
 # a COMPLETELY EMPTY log — because the image sets WINEDEBUG=-all, which
 # suppresses every Wine diagnostic. This run overrides WINEDEBUG for the
 # installer only (err,seh) so the build log finally shows why it dies.
-RUN Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 & \
-    sleep 2; \
+# Round 4 (build 2026-12-03 08:01): diagnostics spoke — Wine could not
+# open the display: "nodrv_CreateWindow ... Make sure that your display
+# server is running". The step started Xvfb but never checked it was up,
+# and X clients can also fail on access control in build sandboxes.
+# Round 5: start Xvfb with -ac, WAIT for its socket, show its log.
+RUN Xvfb :99 -screen 0 1280x800x24 -ac >/tmp/xvfb.log 2>&1 & \
+    for i in $(seq 1 30); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 1; done; \
+    ls -la /tmp/.X11-unix/ || true; \
+    echo "---- xvfb log ----"; cat /tmp/xvfb.log || true; \
     WINEDEBUG=err,seh timeout 900 wine /opt/mt5/mt5setup.exe >/tmp/mt5-install.log 2>&1 || true; \
     sleep 5; \
     wineserver -k || true; pkill Xvfb || true; \
